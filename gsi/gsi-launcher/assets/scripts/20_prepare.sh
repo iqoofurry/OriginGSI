@@ -559,6 +559,14 @@ if [ -f "$STAGE/zygote_exec" ]; then
     cp -f "$STAGE/zygote_exec" "$ROOTFS/data/zygote_exec"
     chmod 755 "$ROOTFS/data/zygote_exec"
 fi
+# drop_uid: keystore2 должен работать от uid keystore (1017), как его
+# запускает init на обычной системе. В контейнере init нет — сбрасываем
+# права крошечным статическим helper'ом (tools/drop_uid.c).
+if [ -f "$STAGE/drop_uid" ]; then
+    cp -f "$STAGE/drop_uid" "$ROOTFS/data/local/tmp/drop_uid"
+    chmod 755 "$ROOTFS/data/local/tmp/drop_uid"
+    chown 0:0 "$ROOTFS/data/local/tmp/drop_uid" 2>/dev/null || true
+fi
 mkdir -p "$ROOTFS/data/user/0" "$ROOTFS/data/user_de/0" "$ROOTFS/data/adb" \
          "$ROOTFS/data/system/users/0" "$ROOTFS/data/system_de/0/spblob" "$ROOTFS/data/system_ce/0" \
          "$ROOTFS/data/misc/user/0" "$ROOTFS/data/misc_de/0" "$ROOTFS/data/misc_ce/0" \
@@ -615,26 +623,26 @@ mkdir -p "$ROOTFS/data/misc/bluedroid" "$ROOTFS/data/misc/bluetooth" 2>/dev/null
 chown 1002:1002 "$ROOTFS/data/misc/bluedroid" "$ROOTFS/data/misc/bluetooth" 2>/dev/null || true
 chmod 0770 "$ROOTFS/data/misc/bluedroid" "$ROOTFS/data/misc/bluetooth" 2>/dev/null || true
 
-# --- 5a. Android 16: SP user 0 заимствуем у host (gatekeeper/keystore общие) -
-# Host и гость делят gatekeeperd и keystore2. На свежем госте /data нет
-# synthetic password (SP), поэтому LockSettingsService.unlockUserKeyIfUnsecured
-# не может разблокировать user 0 ("could not unlock user" -> FallbackHome и
-# чёрный экран). Создать новый SP в госте нельзя: gatekeeper/keystore для
-# user 0 уже инициализированы хостом с другим паролем (initUserSuperKeys
-# падает с IllegalStateException).
+# --- 5a. Android 16: у гостя СВОЙ keystore2 и свой synthetic password ------
+# Host и гость больше не делят keystore2: 30_takeover.sh останавливает host
+# экземпляр, 40_inner.sh поднимает гостевой /system/bin/keystore2 с базой
+# внутри userdata.img. Гость сам создаёт synthetic password (SP) для user 0
+# и ключ-протектор synthetic_password_<hex> в СВОЁМ keystore. Поэтому
+# разблокировка не зависит от пароля OriginOS и от ключей конкретного
+# аппарата — работает на любом Z9 Turbo.
 #
-# Решение: переносим в образ SP-состояние user 0 хоста — строки sp-handle в
-# locksettings.db и каталог /data/system_de/0/spblob. Гость разворачивает тот
-# же SP через общий gatekeeper и разблокирует общий keystore user 0. Пишем
-# только внутрь userdata.img; host читается.
+# Здесь только готовим каталог гостевого keystore и убираем SP, оставшийся
+# от 1.7.1/1.7.2 (seed или host-SP), если его ключа в гостевом keystore нет.
+# Дальше SP создаст сам гость на первом boot.
 LSDB_REL="/data/system/locksettings.db"
 LSDB="$ROOTFS$LSDB_REL"
 TMP_REL="/data/system/.locksettings.db.tmp"
 TMP="$ROOTFS$TMP_REL"
-HOST_LSDB="/data/system/locksettings.db"
-HOST_SPBLOB="/data/system_de/0/spblob"
 GUEST_SPBLOB="$ROOTFS/data/system_de/0/spblob"
-mkdir -p "$ROOTFS/data/system" "$GUEST_SPBLOB" 2>/dev/null || true
+GUEST_KS="$ROOTFS/data/misc/keystore"
+mkdir -p "$ROOTFS/data/system" "$ROOTFS/data/misc" "$GUEST_KS" 2>/dev/null || true
+chown 1017:1017 "$GUEST_KS" 2>/dev/null || true
+chmod 0700 "$GUEST_KS" 2>/dev/null || true
 HOST_SQLITE=/system/bin/sqlite3
 [ -x "$HOST_SQLITE" ] || HOST_SQLITE=""
 GUEST_SQLITE=0
@@ -648,23 +656,15 @@ lsdb_sql() {  # $1=путь внутри /data, $2=SQL
         return 1
     fi
 }
-# Гость уже имеет SP?
-guest_sp_handle() {
-    [ -f "$LSDB" ] || return 1
-    [ -n "$(lsdb_sql "$LSDB_REL" "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;")" ]
-}
-# SP хоста (user 0)?
-host_sp_handle() {
-    [ -n "$HOST_SQLITE" ] && [ -f "$HOST_LSDB" ] || return 1
-    [ -n "$("$HOST_SQLITE" "$HOST_LSDB" "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;" 2>/dev/null)" ]
-}
 if [ -z "$HOST_SQLITE" ] && [ "$GUEST_SQLITE" = "0" ]; then
-    echo "WARN: sqlite3 не найден — SP user 0 не перенести"
+    echo "WARN: sqlite3 не найден — SP user 0 не подготовить"
 elif [ ! -f "$LSDB" ]; then
     # Свежий образ: собираем DB во временном файле и подменяем атомарно,
     # чтобы при обрыве не остался файл с user_version=0 и без таблиц.
+    # Флаг migrated_all_users_to_sp_and_bound_keys НЕ ставим: на первом boot
+    # LockSettingsService должен создать SP (см. onThirdPartyAppsStarted).
     rm -f "$TMP" 2>/dev/null || true
-    if lsdb_sql "$TMP_REL" "CREATE TABLE IF NOT EXISTS android_metadata (locale TEXT); CREATE TABLE IF NOT EXISTS locksettings (_id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,user INTEGER,value TEXT); INSERT INTO locksettings(name,user,value) VALUES('migrated_all_users_to_sp_and_bound_keys',0,'1'); INSERT INTO locksettings(name,user,value) VALUES('migrated_keystore_namespace',0,'true'); INSERT INTO locksettings(name,user,value) VALUES('migrated_frp2',0,'1'); PRAGMA user_version=2;" \
+    if lsdb_sql "$TMP_REL" "CREATE TABLE IF NOT EXISTS android_metadata (locale TEXT); CREATE TABLE IF NOT EXISTS locksettings (_id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,user INTEGER,value TEXT); INSERT INTO locksettings(name,user,value) VALUES('migrated_keystore_namespace',0,'true'); INSERT INTO locksettings(name,user,value) VALUES('migrated_frp2',0,'1'); PRAGMA user_version=2;" \
             && mv -f "$TMP" "$LSDB"; then
         echo "Guest locksettings.db: создана (fresh)"
     else
@@ -673,67 +673,48 @@ elif [ ! -f "$LSDB" ]; then
     fi
 fi
 
-GUEST_SP_SEED="$STAGE/guest_sp_seed"
-SEED_HANDLE=$(cat "$GUEST_SP_SEED/sp_handle" 2>/dev/null | tr -d '[:space:]')
-if [ -z "$SEED_HANDLE" ] && [ -n "$HOST_SQLITE" ] && [ -f "$GUEST_SP_SEED/locksettings.db" ]; then
-    SEED_HANDLE=$("$HOST_SQLITE" "$GUEST_SP_SEED/locksettings.db" \
-        "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;" 2>/dev/null \
-        | tr -d '[:space:]')
-fi
-case "$SEED_HANDLE" in ''|*[!0-9]*) SEED_HANDLE="" ;; esac
-if [ -f "$LSDB" ] && [ -n "$SEED_HANDLE" ] && [ -d "$GUEST_SP_SEED/spblob" ]; then
-    # Seed — SP без пароля, созданный самим GSI в 1.6.x (Weaver отключён для
-    # незаблокированного пользователя, Gatekeeper не участвует). Заменяем им
-    # SP образа: гость разблокирует user 0 без ввода пароля host.
+# Keystore2 хранит ключ-протектор SP под alias synthetic_password_<hex>.
+# Ключ и spblob должны лежать в ОДНОМ месте — в гостевом keystore и гостевом
+# /data. SP из 1.7.1/1.7.2 (seed/хост-SP) создавался в keystore host, поэтому
+# в госте его ключа нет; такой SP бесполезен и только роняет system_server.
+keystore_has_sp_key() {
+    [ -n "$1" ] || return 1
+    $BB grep -aq "synthetic_password_$1" "$GUEST_KS"/persistent.sqlite* 2>/dev/null
+}
+G_HANDLE=$(lsdb_sql "$LSDB_REL" \
+    "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;" 2>/dev/null \
+    | tr -d '[:space:]')
+case "$G_HANDLE" in ''|*[!0-9-]*) G_HANDLE="" ;; esac
+[ -n "${G_HANDLE#-}" ] || G_HANDLE=""
+G_HEX=""
+[ -n "$G_HANDLE" ] && G_HEX=$(printf '%x' "$G_HANDLE" 2>/dev/null)
+if [ -f "$LSDB" ] && [ -n "$G_HANDLE" ] && ! keystore_has_sp_key "$G_HEX"; then
+    echo "Guest SP: ключа старого SP нет в гостевом keystore — сброс SP"
+    # Одноразовая миграция образа с 1.7.1/1.7.2: убираем spblob, SP-строки и
+    # keystore (в нём могли остаться super keys от чужого SP). Флаги миграции
+    # удаляем, чтобы LockSettingsService создал SP заново на этом boot.
     rm -rf "$GUEST_SPBLOB" 2>/dev/null || true
     mkdir -p "$GUEST_SPBLOB" 2>/dev/null || true
-    $BB cp -a "$GUEST_SP_SEED/spblob/." "$GUEST_SPBLOB/" 2>/dev/null \
-        && echo "Guest SP: seed без пароля скопирован"
-    if lsdb_sql "$LSDB_REL" "DELETE FROM locksettings WHERE user=0 AND name IN ('sp-handle','prev-sp-handle','sp-handle-ts'); INSERT INTO locksettings(name,user,value) VALUES('sp-handle',0,'$SEED_HANDLE'); UPDATE locksettings SET value='1' WHERE user=0 AND name='migrated_all_users_to_sp_and_bound_keys';" \
-            && guest_sp_handle; then
-        echo "Guest SP: sp-handle seed импортирован (без пароля)"
+    rm -rf "$GUEST_KS" 2>/dev/null || true
+    mkdir -p "$GUEST_KS" 2>/dev/null || true
+    chown 1017:1017 "$GUEST_KS" 2>/dev/null || true
+    chmod 0700 "$GUEST_KS" 2>/dev/null || true
+    if lsdb_sql "$LSDB_REL" "DELETE FROM locksettings WHERE user=0 AND name IN ('sp-handle','prev-sp-handle','sp-handle-ts'); DELETE FROM locksettings WHERE user=0 AND name IN ('migrated_all_users_to_sp_and_bound_keys','migrated_weaver_disabled_on_unsecured_users');"; then
+        echo "Guest SP: sp-handle и флаги миграции удалены (SP создаст гость)"
     else
-        echo "WARN: не удалось импортировать sp-handle из seed"
+        echo "WARN: не удалось сбросить SP в locksettings.db"
     fi
-    $BB chown -R 1000:1000 "$GUEST_SPBLOB" 2>/dev/null || true
-    $BB chmod 0700 "$GUEST_SPBLOB" 2>/dev/null || true
-    for f in "$GUEST_SPBLOB/"*; do
-        [ -f "$f" ] && $BB chmod 0600 "$f" 2>/dev/null || true
-    done
-elif [ -f "$LSDB" ] && ! guest_sp_handle; then
-    HOST_LSDB_SNAP="$STAGE/.host_locksettings.db"
-    if host_sp_handle; then
-        # Снимок живой host DB (без гонки с system_server), затем импорт только
-        # SP-строк user 0 — host-настройки не переносим.
-        rm -f "$HOST_LSDB_SNAP" 2>/dev/null || true
-        "$HOST_SQLITE" "$HOST_LSDB" ".backup '$HOST_LSDB_SNAP'" 2>/dev/null \
-            || $BB cp -f "$HOST_LSDB" "$HOST_LSDB_SNAP" 2>/dev/null
-        if [ -f "$HOST_LSDB_SNAP" ] \
-                && lsdb_sql "$LSDB_REL" "ATTACH DATABASE '$HOST_LSDB_SNAP' AS h; INSERT OR REPLACE INTO locksettings(name,user,value) SELECT name,user,value FROM h.locksettings WHERE user=0 AND name IN ('sp-handle','prev-sp-handle','sp-handle-ts'); UPDATE locksettings SET value='1' WHERE user=0 AND name='migrated_all_users_to_sp_and_bound_keys'; DETACH DATABASE h;" \
-                && guest_sp_handle; then
-            echo "Guest SP: sp-handle импортирован от host"
-        else
-            echo "WARN: не удалось импортировать sp-handle из host locksettings.db"
-        fi
-        rm -f "$HOST_LSDB_SNAP" 2>/dev/null || true
-        # Копируем сами блобы SP (имена файлов = handle в hex).
-        if [ -d "$HOST_SPBLOB" ]; then
-            $BB cp -a "$HOST_SPBLOB/." "$GUEST_SPBLOB/" 2>/dev/null \
-                && echo "Guest SP: spblob скопирован от host"
-        else
-            echo "WARN: host $HOST_SPBLOB отсутствует"
-        fi
-        $BB chown -R 1000:1000 "$GUEST_SPBLOB" 2>/dev/null || true
-        $BB chmod 0700 "$GUEST_SPBLOB" 2>/dev/null || true
-        for f in "$GUEST_SPBLOB/"*; do
-            [ -f "$f" ] && $BB chmod 0600 "$f" 2>/dev/null || true
-        done
-    else
-        echo "WARN: у host нет SP user 0 — гость не сможет разблокировать user 0"
-    fi
-elif [ -f "$LSDB" ]; then
-    echo "Guest SP: sp-handle уже есть"
 fi
+chown -R 1000:1000 "$GUEST_SPBLOB" 2>/dev/null || true
+chmod 0700 "$GUEST_SPBLOB" 2>/dev/null || true
+# Раньше в этом же скрипте есть chown -R 1000:1000 /data/misc — вернём
+# гостевому keystore его uid/права (keystore2 работает от 1017).
+chown -R 1017:1017 "$GUEST_KS" 2>/dev/null || true
+chmod 0700 "$GUEST_KS" 2>/dev/null || true
+for f in "$GUEST_KS"/*; do
+    [ -d "$f" ] && chmod 0700 "$f" 2>/dev/null || true
+    [ -f "$f" ] && chmod 0600 "$f" 2>/dev/null || true
+done
 
 if [ -f "$LSDB" ]; then
     chown 1000:1000 "$LSDB" 2>/dev/null || true

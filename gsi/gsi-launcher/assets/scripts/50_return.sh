@@ -114,29 +114,32 @@ for p in /proc/[0-9]*; do
     fi
 done
 
-# 2. Убиваем гостевые процессы. Делаем это только если rootfs ещё смонтирован
-#    (контейнер реально работал). Иначе можно убить host SF/zygote.
-#    Host zygote/system_server остановлены 30_takeover.sh, поэтому эти имена
-#    сейчас = только гости.
+# 2. Убиваем гостевые процессы.
 #    ЗАПРЕЩЕНО убивать по имени: vold, apexd, audioserver, cameraserver,
 #    media.player, vendor.* — они общие с host и не были остановлены.
-GUEST_ACTIVE=0
-$BB mount 2>/dev/null | grep -q "$ROOTFS " && GUEST_ACTIVE=1
-if [ "$GUEST_ACTIVE" = "1" ]; then
-    for name in zygote_exec zygote64 app_process64 system_server webview_zygote \
-                bootanimation surfaceflinger wificond media.codec; do
-        for p in $(pidof "$name" 2>/dev/null); do
-            kill -9 "$p" 2>/dev/null || true
-        done
+# Гостевые процессы ищем по mount-namespace, а не по `mount | grep $ROOTFS`:
+# контейнер делает pivot_root в СВОЁМ namespace, и в host-namespace гостевых
+# mount-ов не видно. Поэтому раньше GUEST_ACTIVE определялся по устаревшему
+# кэшу /proc/mounts и мог быть 0 — гостевые app-процессы выживали, держали
+# loop-устройства и память. Признак гостя: в /proc/<pid>/mountinfo есть
+# путь stage (mountinfo показывает его как "/local/tmp/z9_stage/...").
+guest_pids() {
+    for p in /proc/[0-9]*; do
+        _gpid=${p#/proc/}
+        [ "$_gpid" = "$$" ] && continue
+        # В mountinfo путь виден как "/local/tmp/z9_stage/..." (без /data).
+        $BB grep -q "z9_stage" "$p/mountinfo" 2>/dev/null && echo "$_gpid"
     done
-    # Гостевые app-процессы (systemui/permissioncontroller/...) — cmdline
-    # app_process64. Host-аналоги уже мертвы вместе с host zygote.
-    pkill -9 -f "/system/bin/app_process" 2>/dev/null || true
+}
+GPIDS=$(guest_pids)
+if [ -n "$GPIDS" ]; then
+    echo "guest processes: $(echo $GPIDS | wc -w) — останавливаю"
+    kill -9 $GPIDS 2>/dev/null || true
     panel_on
-    sleep 1
+    sleep 2
     panel_on
 else
-    echo "Контейнер не активен (rootfs не смонтирован) — гостевые процессы не трогаю."
+    echo "Контейнер не активен (гостевых процессов нет) — host не трогаю."
 fi
 
 # 2a. СРАЗУ поднимаем host surfaceflinger, не дожидаясь unmount/netd.
@@ -173,6 +176,38 @@ panel_on
 setprop ctl.start surfaceflinger 2>/dev/null || echo "!!! ctl.start surfaceflinger: отказ"
 sleep 2
 
+# 2b. keystore2: возвращаем host-экземпляр ДО старта host zygote
+#     (system_server сразу обращается к keystore при разблокировке user 0).
+#     Гостевой экземпляр уже погашен в шаге 2.
+if [ -f "$STAGE/data/keystore_host_stopped" ]; then
+    # Гостевой keystore2 уже убит выше вместе со всем контейнером; на всякий
+    # случай добиваем только тот, что реально в гостевом namespace, чтобы
+    # никогда не тронуть host-экземпляр.
+    for kp in $(pidof keystore2 2>/dev/null); do
+        $BB grep -q "z9_stage" "/proc/$kp/mountinfo" 2>/dev/null \
+            && kill -9 "$kp" 2>/dev/null || true
+    done
+    sleep 1
+    setprop ctl.start keystore2 2>/dev/null || echo "!!! ctl.start keystore2: отказ"
+    i=0
+    while [ "$i" -lt 40 ]; do
+        # service check (не list): list зовёт каждый сервис и виснет на мёртвых.
+        service check android.security.maintenance >/dev/null 2>&1 && break
+        i=$((i + 1))
+        sleep 0.25
+    done
+    if service check android.security.maintenance >/dev/null 2>&1; then
+        echo "host keystore2 возвращён (pid=$(pidof keystore2 2>/dev/null))"
+    else
+        echo "!!! host keystore2 не зарегистрировался"
+    fi
+    rm -f "$STAGE/data/keystore_host_stopped"
+else
+    # Маркера нет — host keystore2 и не останавливался; на всякий случай
+    # ctl.start идемпотентен и не тронет уже работающий сервис.
+    pidof keystore2 >/dev/null 2>&1 || setprop ctl.start keystore2 2>/dev/null || true
+fi
+
 # 3. Сбрасываем гостевой образ и аккуратно отмонтируем его.
 #    umount без -l: данные должны дойти до ext4; -l только как fallback.
 #    dirty-флаг снимаем только после чистого umount+detach; иначе следующий
@@ -183,7 +218,7 @@ if [ "$WAS_MOUNTED" = "1" ]; then
     # Гостевые логи живут в userdata.img. Сохраняем их в host-контроль
     # $STAGE/data, иначе после umount они станут недоступны.
     for f in zygote_stderr.log sf_stderr.log anim.log wificond.log \
-             app_storage.log boot_failures.log aconfigd.log; do
+             app_storage.log boot_failures.log aconfigd.log keystore2.log; do
         [ -f "$ROOTFS/data/$f" ] \
             && cp -f "$ROOTFS/data/$f" "$STAGE/data/$f" 2>/dev/null || true
     done
@@ -198,8 +233,17 @@ if [ "$WAS_MOUNTED" = "1" ]; then
         $BB umount -l "$ROOTFS/data" 2>/dev/null || true
     fi
 fi
-for l in $($BB losetup -a 2>/dev/null | grep -F "$USERDATA" | cut -d: -f1); do
-    $BB losetup -d "$l" 2>/dev/null || true
+# Namespace контейнера уничтожается асинхронно: loop может быть ещё занят
+# сразу после kill -9, поэтому отцепляем с повторами.
+i=0
+while [ "$i" -lt 12 ]; do
+    BUSY=$($BB losetup -a 2>/dev/null | grep -F "$USERDATA" | cut -d: -f1)
+    [ -z "$BUSY" ] && break
+    for l in $BUSY; do
+        $BB losetup -d "$l" 2>/dev/null || true
+    done
+    i=$((i + 1))
+    sleep 0.5
 done
 if ! $BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null \
         && ! $BB losetup -a 2>/dev/null | grep -q -F "$USERDATA"; then
@@ -210,7 +254,7 @@ fi
 
 # 3a. Снимаем mount-и rootfs и payload-loop'ы.
 $BB umount -l "$ROOTFS/system/xbin" 2>/dev/null || true
-for l in $($BB losetup -a 2>/dev/null | grep -E "system\.raw|_payload\.img" | cut -d: -f1); do
+for l in $($BB losetup -a 2>/dev/null | grep -E "system\.raw|payload.*\.img" | cut -d: -f1); do
     # [БЕЗОПАСНО] detach только loop-ов, указывающих на наши образы в $STAGE
     $BB umount -l "$ROOTFS/apex" 2>/dev/null || true
     $BB umount -l "$ROOTFS/dev" 2>/dev/null || true
@@ -273,7 +317,7 @@ setprop ctl.start wificond 2>/dev/null || true
 setprop ctl.start wpa_supplicant 2>/dev/null || true
 i=0
 while [ "$i" -lt 10 ]; do
-    if cmd wifi set-wifi-enabled enabled >/dev/null 2>&1; then
+    if timeout 5 cmd wifi set-wifi-enabled enabled >/dev/null 2>&1; then
         break
     fi
     i=$((i + 1))

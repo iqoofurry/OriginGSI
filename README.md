@@ -32,7 +32,7 @@ zygote и приложения — гостевыми. Управление вы
 - Образ, payload и логи — в `/data/local/tmp/z9_stage`; кэш загрузки —
   в приватном каталоге приложения. Стоковые данные не изменяются.
 
-Текущая версия APK: **1.7.2** (`versionCode 19`), пакет `com.iqoofurry.gsi`.
+Текущая версия APK: **1.7.3** (`versionCode 20`), пакет `com.iqoofurry.gsi`.
 
 ---
 
@@ -102,10 +102,11 @@ adb shell pm install -r -g --user 0 /data/local/tmp/origin-gsi.apk
 OriginOS (host)
 │
 ├─ host kernel / binder / servicemanager / vendor HAL   (общие)
-├─ host vold / keystore2 / gatekeeperd / netd           (общие)
+├─ host vold / gatekeeperd / netd                       (общие)
 ├─ host UI                                             (останавливается)
 │
 └─ unshare -m  →  chroot/pivot_root в $STAGE/rootfs
+   ├─ guest keystore2  (свой SP, свой /data/misc/keystore)
    ├─ guest surfaceflinger
    ├─ guest bootanimation
    ├─ guest zygote64  →  system_server  →  приложения
@@ -175,9 +176,11 @@ OriginOS (host)
 - **Не для повседневного использования.** Это экспериментальный контейнер.
 - **64-бит only.** 32-битные APK (`armeabi-v7a`) не устанавливаются и не
   запускаются: в контейнере только `zygote64`.
-- **Общие vendor HAL и `keystore2` / `gatekeeperd` / `vold`.** В гостевой
-  системе не стоит задавать PIN/графический ключ и записывать отпечаток —
-  это общие с host сервисы.
+- **Общие vendor HAL, `gatekeeperd` и `vold`.** `keystore2` у гостя теперь
+  свой (`data/misc/keystore` внутри `userdata.img`), но `gatekeeperd` и
+  TEE-gatekeeper общие с host. Поэтому в гостевой системе не задавайте
+  PIN/графический ключ и не записывайте отпечаток: это может затереть
+  состояние host.
 - **Камера намеренно отключена:** host `cameraserver` роняет гостевой
   `system_server`.
 - **Wi-Fi и DNS** работают, но возможны конфликты netId между host и
@@ -191,13 +194,16 @@ OriginOS (host)
 - **Обновление до 1.7.x:** гостевая `/data` переезжает в `userdata.img`;
   данные гостя из 1.6.x автоматически не переносятся. Старый каталог
   `/data/local/tmp/z9_stage/data` остаётся на диске до ручной очистки.
-- **Разблокировка без пароля (1.7.1+).** В образ кладётся seed synthetic
-  password, созданный самим GSI без привязки к паролю (так работал 1.6.x).
-  `user 0` разблокируется автоматически, пароль OriginOS вводить не нужно.
-  Это возможно потому, что гостевой `/data` — обычный ext4-образ, а не
-  настоящий FBE. Не задавайте локскрин/PIN и отпечаток в GSI: `gatekeeperd`
-  и `keystore2` общие с host. Приложениям, которым нужен Android Keystore,
-  общий с host namespace может не подойти — это ограничение контейнера.
+- **Разблокировка без пароля (1.7.3+).** У гостя собственный `keystore2`:
+  на время сессии host-экземпляр останавливается, а гость поднимает свой
+  `/system/bin/keystore2` с базой в `userdata.img`. Поэтому `user 0` сам
+  создаёт synthetic password и ключ-протектор на этом аппарате — пароль
+  OriginOS не нужен, seed и ключи конкретного телефона больше не
+  используются. Это возможно потому, что гостевой `/data` — обычный
+  ext4-образ, а не настоящий FBE. Приложения, которым нужен Android
+  Keystore, получают отдельный гостевой namespace; ключи host из GSI
+  недоступны. По-прежнему не задавайте локскрин/PIN и отпечаток в GSI:
+  `gatekeeperd` и TEE общие с host.
 - Исправление bootanimation в 1.6.8 (`service.bootanim.exit` и принудительная
   яркость панели) ещё проверяется на устройстве.
 
@@ -205,7 +211,10 @@ OriginOS (host)
 
 ## Дорожная карта
 
-- **1.7.2** (текущая) — надёжный выход по Vol Up + Vol Down: host
+- **1.7.3** (текущая) — универсальная разблокировка: гость поднимает
+  собственный `keystore2` и создаёт свой SP на любом Z9 Turbo, без пароля
+  OriginOS и без привязки к ключам конкретного аппарата.
+- **1.7.2** — надёжный выход по Vol Up + Vol Down: host
   surfaceflinger поднимается сразу после остановки гостя (экран не остаётся
   чёрным), панель удерживается включённой, gh-watchdog не включается обратно
   до перезагрузки, добавлен `return.log`.

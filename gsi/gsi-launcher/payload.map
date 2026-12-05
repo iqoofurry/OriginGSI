@@ -17,10 +17,6 @@ apk_wipe_data.sh|scripts/apk_wipe_data.sh|755
 framework_patched.jar|payload/framework_patched.jar|644
 libsensorservice_patched.so|payload/libsensorservice_patched.so|644
 zygote_exec|payload/zygote_exec|755
-guest_sp_seed/sp_handle|payload/guest_sp/sp_handle|644
-guest_sp_seed/spblob/0000000000000000.e0|payload/guest_sp/spblob/0000000000000000.e0|600
-guest_sp_seed/spblob/0000000000000000.p1|payload/guest_sp/spblob/0000000000000000.p1|600
-guest_sp_seed/spblob/2fbd73bf9cec1102.secdis|payload/guest_sp/spblob/2fbd73bf9cec1102.secdis|600
-guest_sp_seed/spblob/2fbd73bf9cec1102.spblob|payload/guest_sp/spblob/2fbd73bf9cec1102.spblob|600
+drop_uid|payload/drop_uid|755
 7zz|7zz|755
 lib/libc++_shared.so|lib/libc++_shared.so|644

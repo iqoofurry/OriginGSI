@@ -122,6 +122,63 @@ for f in /system/bin/surfaceflinger /system/bin/app_process64 \
     fi
 done
 
+echo "[Pivoted Root] Starting guest keystore2 (own /data/misc/keystore)..."
+mkdir -p /data/misc/keystore 2>/dev/null
+chown 1017:1017 /data/misc/keystore 2>/dev/null || true
+chmod 0700 /data/misc/keystore 2>/dev/null || true
+# init на обычной системе даёт keystore2 rlimit memlock=unlimited (keystore2.rc);
+# дефолтные 64 КиБ мало для ключевых операций.
+ulimit -l unlimited 2>/dev/null || true
+# Иначе keystore2 в фоновом потоке ждёт apexd.status (может упасть в panic).
+setprop keystore.module_hash.sent true 2>/dev/null || true
+# Host keystore2 остановлен в 30_takeover.sh, поэтому имена android.security.*
+# в servicemanager свободны. Гость создаёт свой SP и super keys в своей базе —
+# без пароля host и без ключей конкретного аппарата.
+# init на обычной системе запускает keystore2 от uid keystore (1017) в домене
+# u:r:keystore:s0; KeyMint HAL может проверять uid (а некоторые реализации —
+# и SELinux-контекст) вызывающего. Поэтому сначала пробуем самый близкий к
+# штатному вариант: runcon keystore + drop_uid до 1017. Если runcon почему-то
+# не сработал — drop_uid без смены домена, затем запуск от root (SELinux
+# permissive; база всё равно только в гостевом /data).
+: > /data/keystore2.log
+start_guest_ks() {  # $1 — необязательный префикс (runcon ...)
+    $1 /data/local/tmp/drop_uid 1017 1017 /system/bin/keystore2 /data/misc/keystore \
+        >> /data/keystore2.log 2>&1 &
+    sleep 2
+    pidof keystore2 >/dev/null 2>&1
+}
+KS_STARTED=0
+if [ -x /data/local/tmp/drop_uid ]; then
+    if command -v runcon >/dev/null 2>&1; then
+        echo "[Pivoted Root] keystore2: runcon u:r:keystore:s0 + uid 1017"
+        start_guest_ks "runcon u:r:keystore:s0" && KS_STARTED=1
+    fi
+    if [ "$KS_STARTED" = 0 ]; then
+        echo "[Pivoted Root] keystore2: uid 1017 (без runcon)"
+        start_guest_ks "" && KS_STARTED=1
+    fi
+fi
+if [ "$KS_STARTED" = 0 ]; then
+    echo "[Pivoted Root] keystore2: запуск от root"
+    /system/bin/keystore2 /data/misc/keystore >> /data/keystore2.log 2>&1 &
+    sleep 2
+fi
+i=0
+while [ "$i" -lt 20 ]; do
+    service check android.security.maintenance >/dev/null 2>&1 && break
+    i=$((i + 1))
+    sleep 0.25
+done
+if pidof keystore2 >/dev/null 2>&1; then
+    echo "[Pivoted Root] keystore2: ALIVE (pid=$(pidof keystore2))"
+else
+    echo "[Pivoted Root] !!! keystore2 DIED. keystore2.log:"
+    tail -n 25 /data/keystore2.log 2>/dev/null
+fi
+if ! service check android.security.maintenance >/dev/null 2>&1; then
+    echo "[Pivoted Root] !!! keystore2 не зарегистрировал android.security.maintenance"
+fi
+
 echo "[Pivoted Root] Starting LineageOS SurfaceFlinger..."
 # debug.renderengine.backend задан в 30_takeover.sh до старта. Skia-бэкенд
 # падает на этом устройстве в SkiaGLRenderEngine::create — лог_stderr ведём

@@ -17,7 +17,7 @@ cp -f "$STAGE/data/takeover.log"       "$LOGS/takeover.log" 2>/dev/null
 # Гостевые логи — в смонтированном userdata.img (до 1.7.0 были в stage/data)
 GDATA="$STAGE/rootfs/data"
 for f in zygote_stderr.log sf_stderr.log anim.log wificond.log \
-         app_storage.log boot_failures.log; do
+         app_storage.log boot_failures.log keystore2.log; do
     cp -f "$GDATA/$f" "$LOGS/$f" 2>/dev/null \
         || cp -f "$STAGE/data/$f" "$LOGS/$f" 2>/dev/null
 done

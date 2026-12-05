@@ -54,6 +54,22 @@ for s in biometrics-fingerprint biometrics-face; do
     [ "$(getprop init.svc.$s)" = "stopped" ] && setprop ctl.start "$s" 2>/dev/null
 done
 
+# --- Reap stale guest processes (прошлый возврат не удался?) ----------------
+# Признак гостя — $ROOTFS в /proc/<pid>/mountinfo (см. комментарий в
+# 50_return.sh: host-namespace не видит гостевых mount-ов, а /proc/mounts
+# может отдавать устаревший кэш). Иначе старые app-процессы держат loop-ы и
+# userdata.img, и 20_prepare не сможет его перемонтировать.
+for p in /proc/[0-9]*; do
+    _gpid=${p#/proc/}
+    [ "$_gpid" = "$$" ] && continue
+    # В mountinfo путь виден как "/local/tmp/z9_stage/..." (без /data),
+    # поэтому ищем по basename stage, а не по полному $ROOTFS.
+    $BB grep -q "z9_stage" "$p/mountinfo" 2>/dev/null || continue
+    echo "stale guest process $_gpid: killing"
+    kill -9 "$_gpid" 2>/dev/null || true
+done
+sleep 1
+
 # --- Battery gate -----------------------------------------------------------
 # Проверяем заряд ДО остановки host UI. Если батарея почти пустая, запуск
 # отменяется без чёрного экрана и без рестарта SurfaceFlinger — host UI
@@ -143,7 +159,7 @@ fi
 ims_i=0
 ims_st=1
 while [ "$ims_i" -lt 15 ]; do
-    if dumpsys telephony.registry 2>/dev/null | grep -q 'mVoiceRegState=0'; then
+    if timeout 10 dumpsys telephony.registry 2>/dev/null | grep -q 'mVoiceRegState=0'; then
         ims_st=0
         break
     fi
@@ -287,6 +303,32 @@ kill -9 $(pidof zygote_exec) 2>/dev/null || true
 kill -9 $(pidof zygote64) 2>/dev/null || true
 kill -9 $(pidof system_server) 2>/dev/null || true
 sleep 1
+
+# --- keystore2: host-экземпляр -> гостевой ----------------------------------
+# Гость создаёт СВОЙ synthetic password и ключ-протектор в
+# /data/misc/keystore своего образа (40_inner.sh запускает гостевой
+# /system/bin/keystore2). Host-экземпляр на время сессии освобождает имена
+# android.security.* в servicemanager; данные host при этом не трогаются.
+# 50_return.sh вернёт host keystore2 (маркер keystore_host_stopped).
+: > "$STAGE/data/keystore_host_stopped"
+setprop ctl.stop keystore2 2>/dev/null || true
+sleep 1
+kill -9 $(pidof keystore2) 2>/dev/null || true
+# ВАЖНО: именно `service check`, а не `service list`. После смерти
+# system_server `service list` пытается достучаться до каждого сервиса
+# (interfaceDescriptor) и навсегда зависает на мёртвых binder'ах.
+# `service check` делает один запрос к servicemanager и не трогает сервисы.
+i=0
+while [ "$i" -lt 40 ]; do
+    service check android.security.maintenance >/dev/null 2>&1 || break
+    i=$((i + 1))
+    sleep 0.25
+done
+if service check android.security.maintenance >/dev/null 2>&1; then
+    echo "WARN: host keystore2 всё ещё в servicemanager (гость перезапишет сервис)"
+else
+    echo "host keystore2 остановлен (имена android.security.* свободны)"
+fi
 
 # netd: host и гость используют ОДИН netd (host /dev/socket виден гостю).
 # Host system_server убит выше, но его сети (netId 100/101/102) живут в
