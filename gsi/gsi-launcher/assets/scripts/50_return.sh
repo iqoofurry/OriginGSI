@@ -16,6 +16,7 @@
 # =====================================================================
 STAGE="/data/local/tmp/z9_stage"
 ROOTFS="$STAGE/rootfs"
+USERDATA="$STAGE/userdata.img"
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
 RP=$(which resetprop 2>/dev/null)
@@ -116,8 +117,42 @@ else
     echo "Контейнер не активен (rootfs не смонтирован) — гостевые процессы не трогаю."
 fi
 
-# 3. Отвязываем staged /data от rootfs и снимаем mount-и rootfs.
-$BB umount -l "$ROOTFS/data" 2>/dev/null || true
+# 3. Сбрасываем гостевой образ и аккуратно отмонтируем его.
+#    umount без -l: данные должны дойти до ext4; -l только как fallback.
+#    dirty-флаг снимаем только после чистого umount+detach; иначе следующий
+#    запуск обязан прогнать e2fsck.
+WAS_MOUNTED=0
+$BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null && WAS_MOUNTED=1
+if [ "$WAS_MOUNTED" = "1" ]; then
+    # Гостевые логи живут в userdata.img. Сохраняем их в host-контроль
+    # $STAGE/data, иначе после umount они станут недоступны.
+    for f in zygote_stderr.log sf_stderr.log anim.log wificond.log \
+             app_storage.log boot_failures.log aconfigd.log; do
+        [ -f "$ROOTFS/data/$f" ] \
+            && cp -f "$ROOTFS/data/$f" "$STAGE/data/$f" 2>/dev/null || true
+    done
+    sync
+    i=0
+    while [ "$i" -lt 5 ]; do
+        $BB umount "$ROOTFS/data" 2>/dev/null && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if $BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null; then
+        $BB umount -l "$ROOTFS/data" 2>/dev/null || true
+    fi
+fi
+for l in $($BB losetup -a 2>/dev/null | grep -F "$USERDATA" | cut -d: -f1); do
+    $BB losetup -d "$l" 2>/dev/null || true
+done
+if ! $BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null \
+        && ! $BB losetup -a 2>/dev/null | grep -q -F "$USERDATA"; then
+    rm -f "$STAGE/userdata_dirty" 2>/dev/null || true
+else
+    echo "guest /data не отцеплен — dirty-флаг оставлен для e2fsck"
+fi
+
+# 3a. Снимаем mount-и rootfs и payload-loop'ы.
 $BB umount -l "$ROOTFS/system/xbin" 2>/dev/null || true
 for l in $($BB losetup -a 2>/dev/null | grep -E "system\.raw|_payload\.img" | cut -d: -f1); do
     # [БЕЗОПАСНО] detach только loop-ов, указывающих на наши образы в $STAGE

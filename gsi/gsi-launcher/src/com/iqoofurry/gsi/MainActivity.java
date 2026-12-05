@@ -276,6 +276,12 @@ public class MainActivity extends Activity {
         StringBuilder d = new StringBuilder();
         d.append("LineageOS 23.2 • 2026-05-24 • VANILLA EXT4");
         if (imageSize > 0) d.append("\nРазмер: ").append(GsiDownloader.human(imageSize));
+        long userdataUsedKb = num(status.get("userdata_used_kb"));
+        if ("1".equals(str(status.get("userdata_present")))) {
+            d.append("\nГостевые данные: ")
+                    .append(GsiDownloader.human(userdataUsedKb * 1024L))
+                    .append(" из 16 ГиБ");
+        }
         if (!imageOk) d.append("\nБудет скачан с SourceForge и проверен по sha256.");
         imgDetail.setText(d.toString());
 

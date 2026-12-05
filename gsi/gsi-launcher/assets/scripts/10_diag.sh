@@ -121,6 +121,22 @@ ls -la /data/vendor/fingerprint /data/vendor/biometrics /data/vendor/fpc 2>/dev/
 say "dumpsys fingerprint:"
 dumpsys fingerprint 2>/dev/null | head -n 25
 
+# --- гостевая /data: sparse ext4 -------------------------------------------
+say ""
+say "--- guest userdata.img ---"
+if [ -f "$STAGE/userdata.img" ]; then
+    ls -lh "$STAGE/userdata.img" 2>/dev/null
+    say "logical_size=$(stat -c%s "$STAGE/userdata.img" 2>/dev/null)"
+    say "allocated=$(du -h "$STAGE/userdata.img" 2>/dev/null | awk '{print $1}')"
+    say "dirty=$([ -f "$STAGE/userdata_dirty" ] && echo yes || echo no)"
+    say "loops:"
+    $BB losetup -a 2>/dev/null | grep -F "$STAGE/userdata.img" | sed 's/^/  /'
+    say "mount:"
+    grep "$STAGE/rootfs/data" /proc/self/mountinfo 2>/dev/null | sed 's/^/  /'
+else
+    say "userdata.img отсутствует (будет создан при первом запуске)"
+fi
+
 # --- дисковое место ----------------------------------------------------------
 say ""
 say "--- df /data ---"

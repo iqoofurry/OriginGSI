@@ -12,14 +12,15 @@ mkdir -p "$LOGS"
 D=$(date +%Y%m%d_%H%M%S)
 echo "=== collecting logs $D ==="
 
-# Мастер-лог контейнера
+# Мастер-лог контейнера (host-контроль)
 cp -f "$STAGE/data/takeover.log"       "$LOGS/takeover.log" 2>/dev/null
-cp -f "$STAGE/data/zygote_stderr.log"  "$LOGS/zygote_stderr.log" 2>/dev/null
-cp -f "$STAGE/data/sf_stderr.log"      "$LOGS/sf_stderr.log" 2>/dev/null
-cp -f "$STAGE/data/anim.log"           "$LOGS/anim.log" 2>/dev/null
-cp -f "$STAGE/data/wificond.log"       "$LOGS/wificond.log" 2>/dev/null
-cp -f "$STAGE/data/app_storage.log"    "$LOGS/app_storage.log" 2>/dev/null
-cp -f "$STAGE/data/boot_failures.log"  "$LOGS/boot_failures.log" 2>/dev/null
+# Гостевые логи — в смонтированном userdata.img (до 1.7.0 были в stage/data)
+GDATA="$STAGE/rootfs/data"
+for f in zygote_stderr.log sf_stderr.log anim.log wificond.log \
+         app_storage.log boot_failures.log; do
+    cp -f "$GDATA/$f" "$LOGS/$f" 2>/dev/null \
+        || cp -f "$STAGE/data/$f" "$LOGS/$f" 2>/dev/null
+done
 cp -f /data/local/tmp/adb_watchdog.log "$LOGS/adb_watchdog.log" 2>/dev/null
 cp -f /data/local/tmp/ui_activator.log "$LOGS/ui_activator.log" 2>/dev/null
 

@@ -12,6 +12,7 @@
 # Запуск: su -c 'sh /data/local/tmp/z9_stage/30_takeover.sh'
 # =====================================================================
 STAGE="/data/local/tmp/z9_stage"
+ROOTFS="$STAGE/rootfs"
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
 RP=$(which resetprop 2>/dev/null)
@@ -442,8 +443,8 @@ $SETSID $BB sh -c "sleep 20; sh '$STAGE/data/diag.sh' > '$STAGE/data/diag_20s.lo
 echo "=== [3/3] Launching container inner ==="
 cp -f "$STAGE/40_inner.sh" "$STAGE/data/master_inner.sh"
 chmod 755 "$STAGE/data/master_inner.sh"
-cp -f "$STAGE/zygote_exec" "$STAGE/data/zygote_exec"
-chmod 755 "$STAGE/data/zygote_exec"
+cp -f "$STAGE/zygote_exec" "$ROOTFS/data/zygote_exec"
+chmod 755 "$ROOTFS/data/zygote_exec"
 
 # ВАЖНО: НЕ ставить setsid перед unshare! Внутри контейнера процесс станет
 # лидером сессии, а ZygoteInit.main делает Os.setpgid(0,0) и на лидере сессии

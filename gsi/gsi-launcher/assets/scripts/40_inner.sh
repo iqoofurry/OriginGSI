@@ -8,7 +8,8 @@
 #    (обе операции дают EINVAL на этом ядре) — их НЕТ в этом скрипте.
 #  - SELinux-denial на /dev/binder лечится в 30_takeover.sh (policy/permissive).
 #
-# БЕЗОПАСНОСТЬ: все guest-записи идут в guest /data = $STAGE/data (изоляция).
+# БЕЗОПАСНОСТЬ: все guest-записи идут в guest /data = loop-ext4 userdata.img
+# (см. 20_prepare.sh); host /data не затрагивается.
 # =====================================================================
 BB=$(which busybox 2>/dev/null)
 [ -x "$BB" ] || BB=/system/xbin/busybox   # подготовлен 20_prepare.sh (tmpfs)
