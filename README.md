@@ -28,7 +28,7 @@ zygote и приложения — гостевыми. Управление вы
 - Образ, payload и логи — в `/data/local/tmp/z9_stage`; кэш загрузки —
   в приватном каталоге приложения. Стоковые данные не изменяются.
 
-Текущая версия APK: **1.6.8** (`versionCode 15`), пакет `com.iqoofurry.gsi`.
+Текущая версия APK: **1.6.9** (`versionCode 16`), пакет `com.iqoofurry.gsi`.
 
 ---
 
@@ -66,8 +66,8 @@ SDK=/path/to/android-sdk ./gsi/gsi-launcher/build_apk.sh
 ### 2. Установить на телефон
 
 ```sh
-adb push gsi/gsi-launcher/dist/z9-gsi-launcher.apk /data/local/tmp/origing-si.apk
-adb shell pm install -r -g --user 0 /data/local/tmp/origing-si.apk
+adb push gsi/gsi-launcher/dist/z9-gsi-launcher.apk /data/local/tmp/origin-gsi.apk
+adb shell pm install -r -g --user 0 /data/local/tmp/origin-gsi.apk
 ```
 
 Если `adb install` падает на Incremental (`INSTALL_FAILED_MEDIA_UNAVAILABLE`),
