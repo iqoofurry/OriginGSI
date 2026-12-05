@@ -28,7 +28,27 @@ export BB STAGE ROOTFS
 # APK: фиксируем время возврата host (длительность сессии).
 date +%s > "$STAGE/data/session_end" 2>/dev/null || true
 
-echo "=== RETURN TO ORIGINOS ==="
+# Весь вывод — в отдельный persistent-лог: после сброса видно, на каком шаге
+# мягкий возврат остановился. Раньше лог уходил только в volpanic.log.
+RLOG="$STAGE/data/return.log"
+mkdir -p "$STAGE/data" 2>/dev/null || true
+echo "=== RETURN TO ORIGINOS $(date) ===" >>"$RLOG"
+exec >>"$RLOG" 2>&1
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+# Держим панель включённой, пока host SF не поднимется: иначе после убийства
+# гостевого SF экран гаснет, и PMIC/gh-watchdog может сбросить устройство
+# раньше, чем 50_return успеет вернуть host UI.
+panel_on() {
+    for bl in /sys/class/backlight/*; do
+        [ -e "$bl/bl_power" ] || continue
+        echo 0 > "$bl/bl_power" 2>/dev/null || true
+        [ "$(cat "$bl/brightness" 2>/dev/null)" = "0" ] \
+            && echo "${PANEL_BRIGHT:-4000}" > "$bl/brightness" 2>/dev/null || true
+    done
+}
+
+log "=== RETURN TO ORIGINOS ==="
 
 # 0. Снимаем авто-возврат и его keepalive.
 #    ВАЖНО: busybox sh часто "exec"-ит последнюю команду в `sh -c "...; sh
@@ -112,10 +132,46 @@ if [ "$GUEST_ACTIVE" = "1" ]; then
     # Гостевые app-процессы (systemui/permissioncontroller/...) — cmdline
     # app_process64. Host-аналоги уже мертвы вместе с host zygote.
     pkill -9 -f "/system/bin/app_process" 2>/dev/null || true
+    panel_on
     sleep 1
+    panel_on
 else
     echo "Контейнер не активен (rootfs не смонтирован) — гостевые процессы не трогаю."
 fi
+
+# 2a. СРАЗУ поднимаем host surfaceflinger, не дожидаясь unmount/netd.
+#     Раньше экран оставался чёрным 20-30 с, и устройство успевало уйти в
+#     сброс по watchdog. ctl.start требует permissive.
+ORIG_ENF=$(cat "$STAGE/data/orig_enforcing" 2>/dev/null)
+if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+    if ! setenforce 0 2>/dev/null; then
+        for T in /data/adb/magisk/magiskpolicy /data/adb/ksu/bin/magiskpolicy \
+                 /data/adb/ap/bin/magiskpolicy; do
+            [ -x "$T" ] && "$T" --live "permissive *" 2>/dev/null || true
+        done
+        K=$(which ksud 2>/dev/null || echo /data/adb/ksu/bin/ksud)
+        [ -x "$K" ] || K=/data/adb/ksud
+        [ -x "$K" ] && "$K" sepolicy patch "permissive *" 2>/dev/null || true
+        setenforce 0 2>/dev/null || true
+    fi
+    echo "SELinux for ctl.start: $(getenforce 2>/dev/null || echo unknown)"
+fi
+
+# Навигация: 30_takeover.sh ставил qemu.hw.mainkeys=0 для гостевого navbar.
+# Host DisplayPolicy читает это свойство при создании system_server, поэтому
+# возвращаем исходное значение ДО старта host zygote.
+if [ -f "$STAGE/data/orig_mainkeys" ]; then
+    OMK=$(cat "$STAGE/data/orig_mainkeys" 2>/dev/null)
+    [ -n "$OMK" ] && setprop qemu.hw.mainkeys "$OMK" 2>/dev/null || true
+    rm -f "$STAGE/data/orig_mainkeys"
+    echo "qemu.hw.mainkeys restored to $(getprop qemu.hw.mainkeys)"
+else
+    setprop qemu.hw.mainkeys 1 2>/dev/null || true
+fi
+
+panel_on
+setprop ctl.start surfaceflinger 2>/dev/null || echo "!!! ctl.start surfaceflinger: отказ"
+sleep 2
 
 # 3. Сбрасываем гостевой образ и аккуратно отмонтируем его.
 #    umount без -l: данные должны дойти до ext4; -l только как fallback.
@@ -174,38 +230,8 @@ for i in $(seq 1 40); do
 done
 echo "netd restarted: pid=$(pidof netd)"
 
-# 4. Стартуем host UI. ctl.start требует permissive; если Enforcing не
-#    снимается — пробуем точечный sepolicy, как в 30_takeover.sh.
-WAS_ENFORCING=0
-if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
-    WAS_ENFORCING=1
-    if ! setenforce 0 2>/dev/null; then
-        for T in /data/adb/magisk/magiskpolicy /data/adb/ksu/bin/magiskpolicy \
-                 /data/adb/ap/bin/magiskpolicy; do
-            [ -x "$T" ] && "$T" --live "permissive *" 2>/dev/null || true
-        done
-        K=$(which ksud 2>/dev/null || echo /data/adb/ksu/bin/ksud)
-        [ -x "$K" ] || K=/data/adb/ksud
-        [ -x "$K" ] && "$K" sepolicy patch "permissive *" 2>/dev/null || true
-        setenforce 0 2>/dev/null || true
-    fi
-    echo "SELinux for ctl.start: $(getenforce 2>/dev/null || echo unknown)"
-fi
-
-# Навигация: 30_takeover.sh ставил qemu.hw.mainkeys=0 для гостевого navbar.
-# Host DisplayPolicy читает это свойство при создании system_server, поэтому
-# возвращаем исходное значение ДО старта host zygote.
-if [ -f "$STAGE/data/orig_mainkeys" ]; then
-    OMK=$(cat "$STAGE/data/orig_mainkeys" 2>/dev/null)
-    [ -n "$OMK" ] && setprop qemu.hw.mainkeys "$OMK" 2>/dev/null || true
-    rm -f "$STAGE/data/orig_mainkeys"
-    echo "qemu.hw.mainkeys restored to $(getprop qemu.hw.mainkeys)"
-else
-    setprop qemu.hw.mainkeys 1 2>/dev/null || true
-fi
-
-setprop ctl.start surfaceflinger 2>/dev/null || echo "!!! ctl.start surfaceflinger: отказ"
-sleep 3
+# 4. Стартуем host zygote (SF уже запущен в 2a) и остальные сервисы.
+panel_on
 setprop ctl.start zygote 2>/dev/null || echo "!!! ctl.start zygote: отказ"
 sleep 2
 setprop ctl.start cameraserver 2>/dev/null || echo "!!! ctl.start cameraserver: отказ"
@@ -213,17 +239,32 @@ setprop ctl.start cameraserver 2>/dev/null || echo "!!! ctl.start cameraserver: 
 # идемпотентен и полезен, если HAL почему-то остановился.
 setprop ctl.start vendor.sensors-hal-multihal 2>/dev/null || true
 
-# 5. Ждём host system_server, затем возвращаем Enforcing.
+# 5. Ждём host system_server. Панель всё это время держим включённой.
 i=0
 while [ "$i" -lt 20 ]; do
+    panel_on
     pidof system_server >/dev/null 2>&1 && break
     i=$((i + 1))
     sleep 1
 done
-if [ "$WAS_ENFORCING" = "1" ] && [ "$(getenforce 2>/dev/null)" = "Permissive" ]; then
-    setenforce 1 2>/dev/null || true
-fi
 echo "host UI: system_server=$(pidof system_server 2>/dev/null) zygote=$(pidof zygote64 2>/dev/null) sf=$(pidof surfaceflinger 2>/dev/null)"
+
+# 5a. Если SF/zygote не поднялись — один повтор ctl.start (иногда init
+#     пропускает первый запрос после смены SELinux).
+if ! pidof surfaceflinger >/dev/null 2>&1 || ! pidof system_server >/dev/null 2>&1; then
+    echo "host UI не поднялся — повторный ctl.start"
+    setprop ctl.start surfaceflinger 2>/dev/null || true
+    sleep 2
+    setprop ctl.start zygote 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 15 ]; do
+        panel_on
+        pidof system_server >/dev/null 2>&1 && break
+        i=$((i + 1))
+        sleep 1
+    done
+    echo "host UI retry: system_server=$(pidof system_server 2>/dev/null) zygote=$(pidof zygote64 2>/dev/null) sf=$(pidof surfaceflinger 2>/dev/null)"
+fi
 
 # 5b. WiFi: 30_takeover.sh останавливал host wificond (его место занимал
 #     гостевой). Возвращаем host-сервисы и включаем Wi-Fi, иначе wlan0
@@ -243,14 +284,23 @@ echo "WiFi: wificond=$(getprop init.svc.wificond) supplicant=$(getprop init.svc.
 #    host system_server, UsbDeviceManager при старте применит конфиг заново.
 USBCFG=$(getprop persist.sys.usb.config 2>/dev/null)
 [ -n "$USBCFG" ] && setprop sys.usb.config "$USBCFG" 2>/dev/null || true
-# 7. Снимаем блокировку suspend, которую держал 30_takeover.sh для сессии.
+# 7. Ждём, пока host UI немного устоится, и только потом снимаем wakelock.
+#    Если отпустить suspend раньше, чем system_server возьмёт свои wakelock'и,
+#    устройство может уйти в сон и его сбросит PMIC-watchdog.
+sleep 3
+panel_on
 [ -w /sys/power/wake_unlock ] && echo "z9_gsi_session" > /sys/power/wake_unlock 2>/dev/null || true
-# 7b. gh-watchdog: пробуем вернуть (0/rebind на этом ядре обычно не
-# работают — тогда он останется выключенным до перезагрузки).
+# 7b. gh-watchdog ВРЕМЕННО НЕ включаем обратно. Попытка записать 0 во время
+#    мягкого возврата (host UI ещё инициализируется) приводила к сбросу
+#    устройства, хотя host почти поднялся. 30_takeover снова выключит его
+#    при следующем запуске; до перезагрузки он остаётся disabled.
 GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
-if [ -w "$GHW" ]; then
-    echo 0 > "$GHW" 2>/dev/null && echo "gh-watchdog re-enabled" || \
-        echo "gh-watchdog disabled until reboot"
+[ -e "$GHW" ] && echo "gh-watchdog: остаётся disabled до перезагрузки"
+# 8. Возвращаем исходный SELinux. Восстанавливаем только если host изначально
+#    был Enforcing (флаг пишет 30_takeover.sh).
+if [ "$ORIG_ENF" = "1" ] && [ "$(getenforce 2>/dev/null)" = "Permissive" ]; then
+    setenforce 1 2>/dev/null && echo "SELinux restored: Enforcing"
 fi
+rm -f "$STAGE/data/orig_enforcing" 2>/dev/null || true
 echo "SELinux: $(getenforce 2>/dev/null || echo unknown)"
 echo "=== Done. Надёжный вариант восстановления: reboot ==="

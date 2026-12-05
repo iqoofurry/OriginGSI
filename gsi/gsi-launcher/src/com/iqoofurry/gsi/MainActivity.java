@@ -540,7 +540,11 @@ public class MainActivity extends Activity {
             RootShell.Result r = RootShell.run(
                     "tail -n 80 " + Pipeline.STAGE + "/data/run.log 2>/dev/null; "
                             + "echo '--- watchdog ---'; "
-                            + "tail -n 30 " + Pipeline.STAGE + "/data/watchdog.log 2>/dev/null", 30);
+                            + "tail -n 30 " + Pipeline.STAGE + "/data/watchdog.log 2>/dev/null; "
+                            + "echo '--- return ---'; "
+                            + "tail -n 60 " + Pipeline.STAGE + "/data/return.log 2>/dev/null; "
+                            + "echo '--- volpanic ---'; "
+                            + "tail -n 30 " + Pipeline.STAGE + "/data/volpanic.log 2>/dev/null", 30);
             String text = r.out != null && r.out.length() > 0 ? r.out : "Журнал пуст";
             final String trimmed = trim(text, 50000);
             ui.post(() -> logView.setText(trimmed));

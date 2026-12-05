@@ -99,6 +99,11 @@ fi
 # [БЕЗОПАСНО для данных] Права на /dev/binder — MAC-запрет (не DAC):
 # surfaceflinger гостя падает с "Binder driver could not be opened".
 # Порядок: magiskpolicy/ksud (точечные правила) -> setenforce 0 (глобально).
+# Запоминаем исходный режим: 50_return вернёт Enforcing после host UI.
+if [ ! -f "$STAGE/data/orig_enforcing" ]; then
+    [ "$(getenforce 2>/dev/null)" = "Enforcing" ] \
+        && echo 1 > "$STAGE/data/orig_enforcing" 2>/dev/null || true
+fi
 selinux_prepare() {
     if [ "$(getenforce 2>/dev/null)" != "Enforcing" ]; then
         echo "SELinux: $(getenforce 2>/dev/null)"

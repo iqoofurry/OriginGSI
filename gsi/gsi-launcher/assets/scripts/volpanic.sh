@@ -33,43 +33,49 @@ echo "=== volpanic start $(date) dry_run=${DRY_RUN:-0} ==="
 
 [ -x "$GETEVENT" ] || { echo "нет $GETEVENT — выход по кнопкам недоступен"; exit 1; }
 
-# --- Ищем устройства с кнопками громкости. На Z9 Turbo это event0 (up)
-#     и event2 (down). Берём ПЕРВОЕ совпадение: event9 (sound card) тоже
-#     рекламирует обе клавиши, но реальные кнопки приходят на event0/2. ---
-UPD=""; DND=""
+# --- Ищем ВСЕ устройства, которые рекламируют кнопки громкости ------------
+# Раньше бралось ПЕРВОЕ совпадение (event0/event2). Нумерация event* может
+# измениться после перезагрузки, а sound card дублирует capabilities, поэтому
+# «первое» устройство могло не отдавать реальные нажатия — chord не срабатывал,
+# пользователь продолжал держать кнопки, и устройство уходило в сброс.
+# Теперь слушаем каждое найденное устройство одновременно.
+CAND=""
 for d in /dev/input/event*; do
     [ -e "$d" ] || continue
     caps=$("$GETEVENT" -lp "$d" 2>/dev/null)
-    [ -n "$UPD" ] || case "$caps" in *KEY_VOLUMEUP*) UPD="$d" ;; esac
-    [ -n "$DND" ] || case "$caps" in *KEY_VOLUMEDOWN*) DND="$d" ;; esac
+    case "$caps" in
+        *KEY_VOLUMEUP*|*KEY_VOLUMEDOWN*)
+            CAND="$CAND $d"
+            nm=$(printf '%s\n' "$caps" | sed -n 's/.*name: *"\([^"]*\)".*/\1/p' | head -n1)
+            echo "candidate: $d name=${nm:-?}"
+            ;;
+    esac
 done
-[ -n "$UPD" ] && [ -n "$DND" ] || { echo "не нашёл кнопки громкости"; exit 1; }
-echo "vol up: $UPD  vol down: $DND"
-[ "$UPD" = "$DND" ] && echo "WARN: обе кнопки на одном устройстве"
+[ -n "$CAND" ] || { echo "не нашёл устройства с кнопками громкости"; exit 1; }
+echo "vol devices:$CAND"
 
 rm -rf "$STATE"; mkdir -p "$STATE"
 export STATE
 
 # --- Слушатели клавиш: DOWN создаёт файл (mtime = момент нажатия, повторы
-#     его не обновляют), UP удаляет. ------------------------------------
-"$GETEVENT" -l "$UPD" 2>/dev/null | "$BB" sh -c '
-    while read -r line; do
-        case "$line" in
-            *KEY_VOLUMEUP*DOWN*) [ -f "$STATE/up" ] || date +%s > "$STATE/up" ;;
-            *KEY_VOLUMEUP*UP*)   rm -f "$STATE/up" ;;
-        esac
-    done' &
-UP_PID=$!
-"$GETEVENT" -l "$DND" 2>/dev/null | "$BB" sh -c '
-    while read -r line; do
-        case "$line" in
-            *KEY_VOLUMEDOWN*DOWN*) [ -f "$STATE/dn" ] || date +%s > "$STATE/dn" ;;
-            *KEY_VOLUMEDOWN*UP*)   rm -f "$STATE/dn" ;;
-        esac
-    done' &
-DN_PID=$!
+#     его не обновляют), UP удаляет. Стартуем по одному getevent на каждое
+#     устройство: toybox getevent принимает только одно устройство за запуск.
+#     События кнопок пишем в лог — по нему видно, дошло ли нажатие вообще. ---
+LISTENER_PIDS=""
+for d in $CAND; do
+    "$GETEVENT" -l "$d" 2>/dev/null | "$BB" sh -c '
+        while read -r line; do
+            case "$line" in
+                *KEY_VOLUMEUP*DOWN*)   echo "ev up DOWN: $line"; [ -f "$STATE/up" ] || date +%s > "$STATE/up" ;;
+                *KEY_VOLUMEUP*UP*)     echo "ev up UP:   $line"; rm -f "$STATE/up" ;;
+                *KEY_VOLUMEDOWN*DOWN*) echo "ev dn DOWN: $line"; [ -f "$STATE/dn" ] || date +%s > "$STATE/dn" ;;
+                *KEY_VOLUMEDOWN*UP*)   echo "ev dn UP:   $line"; rm -f "$STATE/dn" ;;
+            esac
+        done' &
+    LISTENER_PIDS="$LISTENER_PIDS $!"
+done
 
-cleanup() { kill "$UP_PID" "$DN_PID" 2>/dev/null; }
+cleanup() { kill $LISTENER_PIDS 2>/dev/null; }
 trap cleanup EXIT INT TERM
 
 # --- Основной цикл: тик раз в секунду, держим панель, проверяем chord. ---
