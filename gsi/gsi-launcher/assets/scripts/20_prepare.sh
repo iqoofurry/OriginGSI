@@ -615,19 +615,26 @@ mkdir -p "$ROOTFS/data/misc/bluedroid" "$ROOTFS/data/misc/bluetooth" 2>/dev/null
 chown 1002:1002 "$ROOTFS/data/misc/bluedroid" "$ROOTFS/data/misc/bluetooth" 2>/dev/null || true
 chmod 0770 "$ROOTFS/data/misc/bluedroid" "$ROOTFS/data/misc/bluetooth" 2>/dev/null || true
 
-# --- 5a. Android 16: отключаем LSS-миграцию на keystore-bound SP -----------
-# Host и гость делят keystore2. Для uid 1000 (system) супер-ключ уже создан
-# хостом с другим паролем, поэтому initUserSuperKeys гостя возвращает ошибку
-# и system_server падает:
-#   IllegalStateException: Failed to initialize Keystore super keys for user 0
-#   at LockSettingsService.migrateUserToSpWithBoundKeysLocked
-# Гостю без блокировки экрана SP/супер-ключи не нужны: помечаем миграцию
-# выполненной, иначе Android 16 запускает её на каждом boot и падает снова.
+# --- 5a. Android 16: SP user 0 заимствуем у host (gatekeeper/keystore общие) -
+# Host и гость делят gatekeeperd и keystore2. На свежем госте /data нет
+# synthetic password (SP), поэтому LockSettingsService.unlockUserKeyIfUnsecured
+# не может разблокировать user 0 ("could not unlock user" -> FallbackHome и
+# чёрный экран). Создать новый SP в госте нельзя: gatekeeper/keystore для
+# user 0 уже инициализированы хостом с другим паролем (initUserSuperKeys
+# падает с IllegalStateException).
+#
+# Решение: переносим в образ SP-состояние user 0 хоста — строки sp-handle в
+# locksettings.db и каталог /data/system_de/0/spblob. Гость разворачивает тот
+# же SP через общий gatekeeper и разблокирует общий keystore user 0. Пишем
+# только внутрь userdata.img; host читается.
 LSDB_REL="/data/system/locksettings.db"
 LSDB="$ROOTFS$LSDB_REL"
 TMP_REL="/data/system/.locksettings.db.tmp"
 TMP="$ROOTFS$TMP_REL"
-mkdir -p "$ROOTFS/data/system" 2>/dev/null || true
+HOST_LSDB="/data/system/locksettings.db"
+HOST_SPBLOB="/data/system_de/0/spblob"
+GUEST_SPBLOB="$ROOTFS/data/system_de/0/spblob"
+mkdir -p "$ROOTFS/data/system" "$GUEST_SPBLOB" 2>/dev/null || true
 HOST_SQLITE=/system/bin/sqlite3
 [ -x "$HOST_SQLITE" ] || HOST_SQLITE=""
 GUEST_SQLITE=0
@@ -641,23 +648,66 @@ lsdb_sql() {  # $1=путь внутри /data, $2=SQL
         return 1
     fi
 }
+# Гость уже имеет SP?
+guest_sp_handle() {
+    [ -f "$LSDB" ] || return 1
+    [ -n "$(lsdb_sql "$LSDB_REL" "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;")" ]
+}
+# SP хоста (user 0)?
+host_sp_handle() {
+    [ -n "$HOST_SQLITE" ] && [ -f "$HOST_LSDB" ] || return 1
+    [ -n "$("$HOST_SQLITE" "$HOST_LSDB" "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;" 2>/dev/null)" ]
+}
 if [ -z "$HOST_SQLITE" ] && [ "$GUEST_SQLITE" = "0" ]; then
-    echo "WARN: sqlite3 не найден — SP-миграция Android 16 может уронить system_server"
+    echo "WARN: sqlite3 не найден — SP user 0 не перенести"
 elif [ ! -f "$LSDB" ]; then
     # Свежий образ: собираем DB во временном файле и подменяем атомарно,
     # чтобы при обрыве не остался файл с user_version=0 и без таблиц.
     rm -f "$TMP" 2>/dev/null || true
     if lsdb_sql "$TMP_REL" "CREATE TABLE IF NOT EXISTS android_metadata (locale TEXT); CREATE TABLE IF NOT EXISTS locksettings (_id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,user INTEGER,value TEXT); INSERT INTO locksettings(name,user,value) VALUES('migrated_all_users_to_sp_and_bound_keys',0,'1'); INSERT INTO locksettings(name,user,value) VALUES('migrated_keystore_namespace',0,'true'); INSERT INTO locksettings(name,user,value) VALUES('migrated_frp2',0,'1'); PRAGMA user_version=2;" \
             && mv -f "$TMP" "$LSDB"; then
-        echo "Guest locksettings.db: SP-миграция отключена (fresh)"
+        echo "Guest locksettings.db: создана (fresh)"
     else
         rm -f "$TMP" 2>/dev/null || true
         echo "WARN: не удалось создать guest locksettings.db"
     fi
-else
-    lsdb_sql "$LSDB_REL" "INSERT INTO locksettings(name,user,value) SELECT 'migrated_all_users_to_sp_and_bound_keys',0,'1' WHERE NOT EXISTS (SELECT 1 FROM locksettings WHERE name='migrated_all_users_to_sp_and_bound_keys' AND user=0);" \
-        && echo "Guest locksettings.db: SP-миграция отключена (existing)"
 fi
+
+if [ -f "$LSDB" ] && ! guest_sp_handle; then
+    HOST_LSDB_SNAP="$STAGE/.host_locksettings.db"
+    if host_sp_handle; then
+        # Снимок живой host DB (без гонки с system_server), затем импорт только
+        # SP-строк user 0 — host-настройки не переносим.
+        rm -f "$HOST_LSDB_SNAP" 2>/dev/null || true
+        "$HOST_SQLITE" "$HOST_LSDB" ".backup '$HOST_LSDB_SNAP'" 2>/dev/null \
+            || $BB cp -f "$HOST_LSDB" "$HOST_LSDB_SNAP" 2>/dev/null
+        if [ -f "$HOST_LSDB_SNAP" ] \
+                && lsdb_sql "$LSDB_REL" "ATTACH DATABASE '$HOST_LSDB_SNAP' AS h; INSERT OR REPLACE INTO locksettings(name,user,value) SELECT name,user,value FROM h.locksettings WHERE user=0 AND name IN ('sp-handle','prev-sp-handle','sp-handle-ts'); UPDATE locksettings SET value='1' WHERE user=0 AND name='migrated_all_users_to_sp_and_bound_keys'; DETACH DATABASE h;" \
+                && guest_sp_handle; then
+            echo "Guest SP: sp-handle импортирован от host"
+        else
+            echo "WARN: не удалось импортировать sp-handle из host locksettings.db"
+        fi
+        rm -f "$HOST_LSDB_SNAP" 2>/dev/null || true
+        # Копируем сами блобы SP (имена файлов = handle в hex).
+        if [ -d "$HOST_SPBLOB" ]; then
+            $BB cp -a "$HOST_SPBLOB/." "$GUEST_SPBLOB/" 2>/dev/null \
+                && echo "Guest SP: spblob скопирован от host"
+        else
+            echo "WARN: host $HOST_SPBLOB отсутствует"
+        fi
+        $BB chown -R 1000:1000 "$GUEST_SPBLOB" 2>/dev/null || true
+        $BB chmod 0700 "$GUEST_SPBLOB" 2>/dev/null || true
+        for f in "$GUEST_SPBLOB/"*; do
+            [ -f "$f" ] && $BB chmod 0600 "$f" 2>/dev/null || true
+        done
+    else
+        echo "WARN: у host нет SP user 0 — гость не сможет разблокировать user 0"
+    fi
+elif [ -f "$LSDB" ]; then
+    echo "Guest SP: sp-handle уже есть"
+fi
+
 if [ -f "$LSDB" ]; then
     chown 1000:1000 "$LSDB" 2>/dev/null || true
     chmod 0660 "$LSDB" 2>/dev/null || true
