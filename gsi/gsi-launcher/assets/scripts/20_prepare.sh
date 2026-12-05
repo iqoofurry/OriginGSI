@@ -673,7 +673,34 @@ elif [ ! -f "$LSDB" ]; then
     fi
 fi
 
-if [ -f "$LSDB" ] && ! guest_sp_handle; then
+GUEST_SP_SEED="$STAGE/guest_sp_seed"
+SEED_HANDLE=$(cat "$GUEST_SP_SEED/sp_handle" 2>/dev/null | tr -d '[:space:]')
+if [ -z "$SEED_HANDLE" ] && [ -n "$HOST_SQLITE" ] && [ -f "$GUEST_SP_SEED/locksettings.db" ]; then
+    SEED_HANDLE=$("$HOST_SQLITE" "$GUEST_SP_SEED/locksettings.db" \
+        "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0;" 2>/dev/null \
+        | tr -d '[:space:]')
+fi
+case "$SEED_HANDLE" in ''|*[!0-9]*) SEED_HANDLE="" ;; esac
+if [ -f "$LSDB" ] && [ -n "$SEED_HANDLE" ] && [ -d "$GUEST_SP_SEED/spblob" ]; then
+    # Seed — SP без пароля, созданный самим GSI в 1.6.x (Weaver отключён для
+    # незаблокированного пользователя, Gatekeeper не участвует). Заменяем им
+    # SP образа: гость разблокирует user 0 без ввода пароля host.
+    rm -rf "$GUEST_SPBLOB" 2>/dev/null || true
+    mkdir -p "$GUEST_SPBLOB" 2>/dev/null || true
+    $BB cp -a "$GUEST_SP_SEED/spblob/." "$GUEST_SPBLOB/" 2>/dev/null \
+        && echo "Guest SP: seed без пароля скопирован"
+    if lsdb_sql "$LSDB_REL" "DELETE FROM locksettings WHERE user=0 AND name IN ('sp-handle','prev-sp-handle','sp-handle-ts'); INSERT INTO locksettings(name,user,value) VALUES('sp-handle',0,'$SEED_HANDLE'); UPDATE locksettings SET value='1' WHERE user=0 AND name='migrated_all_users_to_sp_and_bound_keys';" \
+            && guest_sp_handle; then
+        echo "Guest SP: sp-handle seed импортирован (без пароля)"
+    else
+        echo "WARN: не удалось импортировать sp-handle из seed"
+    fi
+    $BB chown -R 1000:1000 "$GUEST_SPBLOB" 2>/dev/null || true
+    $BB chmod 0700 "$GUEST_SPBLOB" 2>/dev/null || true
+    for f in "$GUEST_SPBLOB/"*; do
+        [ -f "$f" ] && $BB chmod 0600 "$f" 2>/dev/null || true
+    done
+elif [ -f "$LSDB" ] && ! guest_sp_handle; then
     HOST_LSDB_SNAP="$STAGE/.host_locksettings.db"
     if host_sp_handle; then
         # Снимок живой host DB (без гонки с system_server), затем импорт только
