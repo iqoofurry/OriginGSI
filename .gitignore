@@ -1,0 +1,33 @@
+# Сборка APK
+gsi/gsi-launcher/build/
+gsi/gsi-launcher/.debug.keystore
+
+# Готовый APK — исключение для релиза
+*.apk
+*.apks
+*.apkm
+*.idsig
+!gsi/gsi-launcher/dist/
+!gsi/gsi-launcher/dist/z9-gsi-launcher.apk
+!gsi/gsi-launcher/dist/z9-gsi-launcher.apk.sha256
+
+# Крупные локальные артефакты — не для git
+_BACKUP/
+hollowroot/
+incoming/
+gsi/tools/
+gsi/z9turbo/
+*.7z
+*.img
+*.raw
+*.part
+
+# Java / Android
+*.class
+*.dex
+
+# ОС и редакторы
+.DS_Store
+Thumbs.db
+*.swp
+*~

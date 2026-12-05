@@ -1,0 +1,249 @@
+# OriginGSI
+
+**LineageOS 23.2 (Android 16) как userspace-контейнер на iQOO Z9 Turbo.**
+Без перепрошивки, без изменения разделов и без затрагивания стоковых данных.
+
+Проект запускает распакованный GSI-образ в отдельном mount namespace поверх
+OriginOS: ядро и часть HAL остаются стоковыми, а framework, SurfaceFlinger,
+zygote и приложения — гостевыми. Управление вынесено в Android-приложение
+**OriginGSI** (Java + XML, без Gradle).
+
+> English: a userspace LineageOS 23.2 GSI container for the iQOO Z9 Turbo
+> (OriginOS 16 / Android 16), controlled by a small sideloaded APK. No stock
+> partitions are modified.
+
+---
+
+## Возможности
+
+- Загрузка LineageOS 23.2 до рабочего стола (SetupWizard → launcher).
+- Гостевые `surfaceflinger`, `bootanimation`, `zygote64`, `system_server`.
+- Тач, аппаратные кнопки, навигация, звук.
+- Wi-Fi гостя и проводной ADB во время сессии.
+- Выход из гостя: **Vol Up + Vol Down, удерживать 2 секунды**.
+- Health-watchdog: аварийный возврат при сбое загрузки, падении
+  `system_server` или низком заряде.
+- Скачивание GSI с SourceForge с докачкой, проверка sha256 архива,
+  распаковка потоком, проверка образа и payload.
+- Образ, payload и логи — в `/data/local/tmp/z9_stage`; кэш загрузки —
+  в приватном каталоге приложения. Стоковые данные не изменяются.
+
+Текущая версия APK: **1.6.8** (`versionCode 15`), пакет `com.iqoofurry.gsi`.
+
+---
+
+## Требования
+
+| Что | Значение |
+|---|---|
+| Устройство | iQOO Z9 Turbo (PD2352 / V2352GA) |
+| Прошивка | OriginOS 16 / Android 16 |
+| Root | SukiSU / KernelSU (`u:r:ksu:s0`) |
+| Архитектура | arm64 (GSI только 64-бит) |
+| ADB | по проводу USB |
+| Свободное место | от 10 ГиБ (образ + распаковка + гостевые данные) |
+| Заряд | не ниже 10 %; для тяжёлых установок — выше 50 % |
+
+Root в SukiSU временный и может теряться после перезагрузки — перед запуском
+проверьте, что приложение получило `su`.
+
+---
+
+## Быстрый старт
+
+### 1. Собрать APK
+
+Нужен Android SDK с `build-tools/34.0.0` и `platforms/android-34`.
+
+```sh
+SDK=/path/to/android-sdk ./gsi/gsi-launcher/build_apk.sh
+```
+
+Результат: `gsi/gsi-launcher/dist/z9-gsi-launcher.apk`.
+Готовый APK также лежит в
+[Releases](https://github.com/iqoofurry/OriginGSI/releases).
+
+### 2. Установить на телефон
+
+```sh
+adb push gsi/gsi-launcher/dist/z9-gsi-launcher.apk /data/local/tmp/origing-si.apk
+adb shell pm install -r -g --user 0 /data/local/tmp/origing-si.apk
+```
+
+Если `adb install` падает на Incremental (`INSTALL_FAILED_MEDIA_UNAVAILABLE`),
+используйте именно связку `adb push` + `pm install`, как выше.
+
+### 3. Подготовить GSI
+
+1. Откройте **OriginGSI** и выдайте приложению root в SukiSU.
+2. Нажмите **«Скачать и подготовить»** — архив скачается с SourceForge,
+   проверится по sha256, распакуется и разложится в
+   `/data/local/tmp/z9_stage`.
+3. Нажмите **«Запустить LineageOS»**. Приложение свернётся, экран перейдёт
+   в гостевую систему.
+
+### 4. Выйти обратно в OriginOS
+
+**Vol Up + Vol Down, 2 секунды.** Авто-возврат по умолчанию выключен;
+health-watchdog срабатывает только при сбое.
+
+---
+
+## Как это работает
+
+```
+OriginOS (host)
+│
+├─ host kernel / binder / servicemanager / vendor HAL   (общие)
+├─ host vold / keystore2 / gatekeeperd / netd           (общие)
+├─ host UI                                             (останавливается)
+│
+└─ unshare -m  →  chroot/pivot_root в $STAGE/rootfs
+   ├─ guest surfaceflinger
+   ├─ guest bootanimation
+   ├─ guest zygote64  →  system_server  →  приложения
+   └─ guest /data  →  $STAGE/data  (до 1.7.0)
+```
+
+Ключевые правила:
+
+- GSI-образ (`system.raw`) монтируется **read-only** через loop.
+- Гостевая `/data` изолирована внутри stage; остальной host `/data`
+  не трогается.
+- Host UI останавливается на время сессии, затем поднимается обратно.
+- Сеть: host и гость используют один `netd`, поэтому перед стартом гостя
+  сети host очищаются, а после возврата — сети гостя.
+
+Скрипты контейнера лежат в
+`gsi/gsi-launcher/assets/scripts/`; они же попадают в APK и раскладываются
+в `/data/local/tmp/z9_stage` при подготовке.
+
+---
+
+## Структура репозитория
+
+```
+.
+├── README.md
+├── .gitignore
+└── gsi/gsi-launcher/            # OriginGSI: APK-лаунчер
+    ├── src/                     # Java-исходники
+    ├── res/                     # layout, strings, drawables
+    ├── assets/scripts/          # скрипты контейнера (payload)
+    ├── assets/payload/          # бинарники payload
+    ├── assets/7zz               # распаковщик 7z (arm64)
+    ├── assets/gsi.json          # закреплённые параметры GSI
+    ├── assets/payload.list      # sha256 файлов payload
+    ├── payload.map              # карта «куда / откуда / права»
+    ├── AndroidManifest.xml
+    ├── build_apk.sh             # сборка без Gradle
+    └── dist/
+        ├── z9-gsi-launcher.apk
+        └── z9-gsi-launcher.apk.sha256
+```
+
+---
+
+## Закреплённый образ
+
+| Параметр | Значение |
+|---|---|
+| GSI | LineageOS 23.2, Vanilla, EXT4 |
+| Версия | `20260524` |
+| Источник | SourceForge, MisterZtr |
+| Архив sha256 | `4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da` |
+| Размер архива | `922022276` |
+| Образ sha256 | `7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff` |
+| Размер образа | `2733260800` |
+
+Любое несовпадение размера или sha256 блокирует запуск. Подменить образ
+без выпуска нового APK нельзя.
+
+---
+
+## Ограничения
+
+- **Не для повседневного использования.** Это экспериментальный контейнер.
+- **64-бит only.** 32-битные APK (`armeabi-v7a`) не устанавливаются и не
+  запускаются: в контейнере только `zygote64`.
+- **Общие vendor HAL и `keystore2` / `gatekeeperd` / `vold`.** В гостевой
+  системе не стоит задавать PIN/графический ключ и записывать отпечаток —
+  это общие с host сервисы.
+- **Камера намеренно отключена:** host `cameraserver` роняет гостевой
+  `system_server`.
+- **Wi-Fi и DNS** работают, но возможны конфликты netId между host и
+  гостем; лечится перезапуском `netd` (уже автоматизировано).
+- **ADB в госте — отдельный.** `/sdcard` в гостевой сессии может быть
+  недоступен; установка приложений:
+  `adb push app.apk /data/local/tmp/` → `pm install -r --user 0 ...`.
+- **Низкий заряд.** На 10–20 % под нагрузкой возможен аппаратный сброс
+  питания. Заряжайте телефон перед тестами.
+- **Root теряется после перезагрузки** (особенность SukiSU).
+- Исправление bootanimation в 1.6.8 (`service.bootanim.exit` и принудительная
+  яркость панели) ещё проверяется на устройстве.
+
+---
+
+## Дорожная карта
+
+- **1.7.0** — гостевая `/data` на разреженном ext4-образе `userdata.img`
+  (логически 16 ГиБ, растёт по мере установки приложений, данные переживают
+  выход и повторный запуск).
+- **1.8.0** — два жёстко закреплённых варианта в одном APK:
+  **Vanilla** и **GApps (MindTheGapps)**.
+
+---
+
+## Ручной запуск без APK
+
+Если APK недоступен, но есть root, ADB и уже разложенный payload:
+
+```sh
+adb shell mkdir -p /data/local/tmp/z9_stage
+adb push LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z /data/local/tmp/z9_stage/vanilla.7z
+```
+
+```sh
+su -c '
+  cd /data/local/tmp/z9_stage
+  LD_LIBRARY_PATH=$PWD/lib ./7zz e -so vanilla.7z \
+    LineageOS-23.2-20260524-VANILLA-EXT4-GSI.img > system.raw.part
+  echo "7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff  system.raw.part" | sha256sum -c -
+  mv -f system.raw.part system.raw
+  chcon u:object_r:apex_data_file:s0 system.raw
+  echo 7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff > .image_verified
+'
+```
+
+```sh
+su -c 'sh /data/local/tmp/z9_stage/20_prepare.sh'
+su -c 'sh /data/local/tmp/z9_stage/start_bg.sh'
+```
+
+Возврат:
+
+```sh
+su -c 'sh /data/local/tmp/z9_stage/50_return.sh'
+```
+
+---
+
+## Безопасность
+
+Проект не изменяет стоковые разделы, но работает с root и монтирует образы
+в `/data`. Перед экспериментами сделайте резервную копию важных данных.
+Автор не несёт ответственности за возможную потерю данных, блокировку
+загрузчика или другие последствия.
+
+Не публикуйте в issue и логах серийные номера устройства, ADB-ключи и
+персональные данные.
+
+---
+
+## Credits
+
+- Идея userspace-подхода и volume-chord — **hollowroot (NeFaniZzz)**.
+- Базовая структура скриптов — адаптация **OneLineage**.
+- Реализация под iQOO Z9 Turbo — **iqoofurry**.
+- GSI — **MisterZtr** (SourceForge).
+- LineageOS — команда **LineageOS**.

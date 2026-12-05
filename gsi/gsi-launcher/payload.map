@@ -1,0 +1,21 @@
+# dest|asset|mode — что и куда раскладывает apk_install_payload.sh
+10_diag.sh|scripts/10_diag.sh|755
+20_prepare.sh|scripts/20_prepare.sh|755
+30_takeover.sh|scripts/30_takeover.sh|755
+40_inner.sh|scripts/40_inner.sh|755
+50_return.sh|scripts/50_return.sh|755
+60_logs.sh|scripts/60_logs.sh|755
+start_bg.sh|scripts/start_bg.sh|755
+touch_keeper.sh|scripts/touch_keeper.sh|755
+usb_keeper.sh|scripts/usb_keeper.sh|755
+volpanic.sh|scripts/volpanic.sh|755
+health_watchdog.sh|scripts/health_watchdog.sh|755
+apk_install_payload.sh|scripts/apk_install_payload.sh|755
+apk_extract_gsi.sh|scripts/apk_extract_gsi.sh|755
+apk_status.sh|scripts/apk_status.sh|755
+apk_wipe_data.sh|scripts/apk_wipe_data.sh|755
+framework_patched.jar|payload/framework_patched.jar|644
+libsensorservice_patched.so|payload/libsensorservice_patched.so|644
+zygote_exec|payload/zygote_exec|755
+7zz|7zz|755
+lib/libc++_shared.so|lib/libc++_shared.so|644

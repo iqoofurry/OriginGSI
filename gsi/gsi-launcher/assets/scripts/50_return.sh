@@ -1,0 +1,221 @@
+#!/system/bin/sh
+# =====================================================================
+# 50_return.sh  —  остановка контейнера и восстановление host UI
+# Устройство: iQOO Z9 Turbo (OriginOS 16)
+#
+# БЕЗОПАСНОСТЬ ДАННЫХ:
+#  [БЕЗОПАСНО] никакие /data-данные host не затрагиваются.
+#  [БЕЗОПАСНО] host vold / apexd / audioserver НЕ трогаются (имена
+#              совпадают с гостевыми — kill по имени запрещён для них).
+#  Самый чистый возврат — перезагрузка; скрипт делает "мягкую" попытку.
+#
+# ВАЖНО: ctl.start работает только в permissive (init проверяет SELinux).
+# Поэтому сначала стартуем сервисы, и только потом возвращаем Enforcing.
+#
+# Запуск: su -c 'sh /data/local/tmp/z9_stage/50_return.sh'
+# =====================================================================
+STAGE="/data/local/tmp/z9_stage"
+ROOTFS="$STAGE/rootfs"
+BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
+[ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
+RP=$(which resetprop 2>/dev/null)
+[ -x "$RP" ] || for c in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop; do
+    [ -x "$c" ] && RP="$c" && break
+done
+export BB STAGE ROOTFS
+
+# APK: фиксируем время возврата host (длительность сессии).
+date +%s > "$STAGE/data/session_end" 2>/dev/null || true
+
+echo "=== RETURN TO ORIGINOS ==="
+
+# 0. Снимаем авто-возврат и его keepalive.
+#    ВАЖНО: busybox sh часто "exec"-ит последнюю команду в `sh -c "...; sh
+#    50_return.sh"`, поэтому auto_return.pid может указывать на НАС САМИХ
+#    ($$). Раньше kill -9 себя же убивал скрипт сразу после заголовка —
+#    именно поэтому auto_return.log содержал только "=== RETURN ===".
+rm -f "$STAGE/data/keepalive"
+if [ -f "$STAGE/data/auto_return.pid" ]; then
+    APID=$(cat "$STAGE/data/auto_return.pid" 2>/dev/null)
+    if [ -n "$APID" ] && [ "$APID" != "$$" ]; then
+        pkill -9 -P "$APID" 2>/dev/null || true
+        kill -9 "$APID" 2>/dev/null || true
+    fi
+    rm -f "$STAGE/data/auto_return.pid"
+fi
+if [ -f "$STAGE/data/volpanic.pid" ]; then
+    VPID=$(cat "$STAGE/data/volpanic.pid" 2>/dev/null)
+    [ -n "$VPID" ] && kill -9 "$VPID" 2>/dev/null || true
+    rm -f "$STAGE/data/volpanic.pid"
+fi
+pkill -9 -f "volpanic_run.sh" 2>/dev/null || true
+
+# Health-watchdog APK: снимаем, чтобы не сработал во время/после возврата.
+if [ -f "$STAGE/data/watchdog.pid" ]; then
+    WPID=$(cat "$STAGE/data/watchdog.pid" 2>/dev/null)
+    [ -n "$WPID" ] && kill -9 "$WPID" 2>/dev/null || true
+    rm -f "$STAGE/data/watchdog.pid"
+fi
+pkill -9 -f "[h]ealth_watchdog_run.sh" 2>/dev/null || true
+
+# USB-ADB keeper больше не нужен: host system_server сейчас поднимется и
+# сам применит persist.sys.usb.config. Если оставить keeper, он будет
+# драться с framework за sys.usb.config.
+if [ -f "$STAGE/data/usb_keeper.pid" ]; then
+    UKPID=$(cat "$STAGE/data/usb_keeper.pid" 2>/dev/null)
+    [ -n "$UKPID" ] && kill -9 "$UKPID" 2>/dev/null || true
+    rm -f "$STAGE/data/usb_keeper.pid"
+fi
+pkill -9 -f "[u]sb_keeper_run.sh" 2>/dev/null || true
+
+# Touch keeper: снимаем force-режим vendor-тача, чтобы host-фреймворк
+# снова управлял lcd_on/жестами сам.
+if [ -f "$STAGE/data/touch_keeper.pid" ]; then
+    TKID=$(cat "$STAGE/data/touch_keeper.pid" 2>/dev/null)
+    [ -n "$TKID" ] && kill -9 "$TKID" 2>/dev/null || true
+    rm -f "$STAGE/data/touch_keeper.pid"
+fi
+pkill -9 -f "[t]ouch_keeper_run.sh" 2>/dev/null || true
+VTS=/sys/class/vts/vivo_ts/status
+[ -w "$VTS/force_normal" ] && echo 0 > "$VTS/force_normal" 2>/dev/null || true
+
+# 1. Гасим suppressor по pid-файлу (30_takeover.sh пишет его при старте).
+#    Резервный вариант — поиск по cmdline (busybox тоже матчится).
+if [ -f "$STAGE/data/suppressor.pid" ]; then
+    SPID=$(cat "$STAGE/data/suppressor.pid" 2>/dev/null)
+    [ -n "$SPID" ] && kill -9 "$SPID" 2>/dev/null || true
+    rm -f "$STAGE/data/suppressor.pid"
+fi
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q "init.svc.zygote_secondary"; then
+        kill -9 "${p#/proc/}" 2>/dev/null || true
+    fi
+done
+
+# 2. Убиваем гостевые процессы. Делаем это только если rootfs ещё смонтирован
+#    (контейнер реально работал). Иначе можно убить host SF/zygote.
+#    Host zygote/system_server остановлены 30_takeover.sh, поэтому эти имена
+#    сейчас = только гости.
+#    ЗАПРЕЩЕНО убивать по имени: vold, apexd, audioserver, cameraserver,
+#    media.player, vendor.* — они общие с host и не были остановлены.
+GUEST_ACTIVE=0
+$BB mount 2>/dev/null | grep -q "$ROOTFS " && GUEST_ACTIVE=1
+if [ "$GUEST_ACTIVE" = "1" ]; then
+    for name in zygote_exec zygote64 app_process64 system_server webview_zygote \
+                bootanimation surfaceflinger wificond media.codec; do
+        for p in $(pidof "$name" 2>/dev/null); do
+            kill -9 "$p" 2>/dev/null || true
+        done
+    done
+    # Гостевые app-процессы (systemui/permissioncontroller/...) — cmdline
+    # app_process64. Host-аналоги уже мертвы вместе с host zygote.
+    pkill -9 -f "/system/bin/app_process" 2>/dev/null || true
+    sleep 1
+else
+    echo "Контейнер не активен (rootfs не смонтирован) — гостевые процессы не трогаю."
+fi
+
+# 3. Отвязываем staged /data от rootfs и снимаем mount-и rootfs.
+$BB umount -l "$ROOTFS/data" 2>/dev/null || true
+$BB umount -l "$ROOTFS/system/xbin" 2>/dev/null || true
+for l in $($BB losetup -a 2>/dev/null | grep -E "system\.raw|_payload\.img" | cut -d: -f1); do
+    # [БЕЗОПАСНО] detach только loop-ов, указывающих на наши образы в $STAGE
+    $BB umount -l "$ROOTFS/apex" 2>/dev/null || true
+    $BB umount -l "$ROOTFS/dev" 2>/dev/null || true
+    $BB umount -l "$ROOTFS" 2>/dev/null || true
+    $BB losetup -d "$l" 2>/dev/null || true
+done
+
+# 3b. netd общий с гостем. Гостевые сети (netId 100+) остаются в netd, и
+#     host получает "File exists" -> без Wi-Fi/мобайла/DNS; кроме того,
+#     destroy на этом ядре может зависнуть и не дать 50_return дойти до
+#     старта UI. Перезапускаем netd (init поднимет заново): in-memory
+#     состояние сетей очищается, host system_server ниже создаст свои.
+kill -9 $(pidof netd) 2>/dev/null || true
+for i in $(seq 1 40); do
+    sleep 0.5
+    timeout 2 ndc interface list >/dev/null 2>&1 && break
+done
+echo "netd restarted: pid=$(pidof netd)"
+
+# 4. Стартуем host UI. ctl.start требует permissive; если Enforcing не
+#    снимается — пробуем точечный sepolicy, как в 30_takeover.sh.
+WAS_ENFORCING=0
+if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+    WAS_ENFORCING=1
+    if ! setenforce 0 2>/dev/null; then
+        for T in /data/adb/magisk/magiskpolicy /data/adb/ksu/bin/magiskpolicy \
+                 /data/adb/ap/bin/magiskpolicy; do
+            [ -x "$T" ] && "$T" --live "permissive *" 2>/dev/null || true
+        done
+        K=$(which ksud 2>/dev/null || echo /data/adb/ksu/bin/ksud)
+        [ -x "$K" ] || K=/data/adb/ksud
+        [ -x "$K" ] && "$K" sepolicy patch "permissive *" 2>/dev/null || true
+        setenforce 0 2>/dev/null || true
+    fi
+    echo "SELinux for ctl.start: $(getenforce 2>/dev/null || echo unknown)"
+fi
+
+# Навигация: 30_takeover.sh ставил qemu.hw.mainkeys=0 для гостевого navbar.
+# Host DisplayPolicy читает это свойство при создании system_server, поэтому
+# возвращаем исходное значение ДО старта host zygote.
+if [ -f "$STAGE/data/orig_mainkeys" ]; then
+    OMK=$(cat "$STAGE/data/orig_mainkeys" 2>/dev/null)
+    [ -n "$OMK" ] && setprop qemu.hw.mainkeys "$OMK" 2>/dev/null || true
+    rm -f "$STAGE/data/orig_mainkeys"
+    echo "qemu.hw.mainkeys restored to $(getprop qemu.hw.mainkeys)"
+else
+    setprop qemu.hw.mainkeys 1 2>/dev/null || true
+fi
+
+setprop ctl.start surfaceflinger 2>/dev/null || echo "!!! ctl.start surfaceflinger: отказ"
+sleep 3
+setprop ctl.start zygote 2>/dev/null || echo "!!! ctl.start zygote: отказ"
+sleep 2
+setprop ctl.start cameraserver 2>/dev/null || echo "!!! ctl.start cameraserver: отказ"
+# Sensors HAL не гасится (30_takeover оставляет его работать), но ctl.start
+# идемпотентен и полезен, если HAL почему-то остановился.
+setprop ctl.start vendor.sensors-hal-multihal 2>/dev/null || true
+
+# 5. Ждём host system_server, затем возвращаем Enforcing.
+i=0
+while [ "$i" -lt 20 ]; do
+    pidof system_server >/dev/null 2>&1 && break
+    i=$((i + 1))
+    sleep 1
+done
+if [ "$WAS_ENFORCING" = "1" ] && [ "$(getenforce 2>/dev/null)" = "Permissive" ]; then
+    setenforce 1 2>/dev/null || true
+fi
+echo "host UI: system_server=$(pidof system_server 2>/dev/null) zygote=$(pidof zygote64 2>/dev/null) sf=$(pidof surfaceflinger 2>/dev/null)"
+
+# 5b. WiFi: 30_takeover.sh останавливал host wificond (его место занимал
+#     гостевой). Возвращаем host-сервисы и включаем Wi-Fi, иначе wlan0
+#     остаётся DOWN после выхода из контейнера.
+setprop ctl.start wificond 2>/dev/null || true
+setprop ctl.start wpa_supplicant 2>/dev/null || true
+i=0
+while [ "$i" -lt 10 ]; do
+    if cmd wifi set-wifi-enabled enabled >/dev/null 2>&1; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+echo "WiFi: wificond=$(getprop init.svc.wificond) supplicant=$(getprop init.svc.wpa_supplicant) wlan0=$(ip -4 addr show wlan0 2>/dev/null | grep -o 'state [A-Z]*' | head -n1)"
+# 6. Переинициализируем USB-конфиг: если gadget развалился из-за смерти
+#    host system_server, UsbDeviceManager при старте применит конфиг заново.
+USBCFG=$(getprop persist.sys.usb.config 2>/dev/null)
+[ -n "$USBCFG" ] && setprop sys.usb.config "$USBCFG" 2>/dev/null || true
+# 7. Снимаем блокировку suspend, которую держал 30_takeover.sh для сессии.
+[ -w /sys/power/wake_unlock ] && echo "z9_gsi_session" > /sys/power/wake_unlock 2>/dev/null || true
+# 7b. gh-watchdog: пробуем вернуть (0/rebind на этом ядре обычно не
+# работают — тогда он останется выключенным до перезагрузки).
+GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
+if [ -w "$GHW" ]; then
+    echo 0 > "$GHW" 2>/dev/null && echo "gh-watchdog re-enabled" || \
+        echo "gh-watchdog disabled until reboot"
+fi
+echo "SELinux: $(getenforce 2>/dev/null || echo unknown)"
+echo "=== Done. Надёжный вариант восстановления: reboot ==="
