@@ -55,17 +55,16 @@ for s in biometrics-fingerprint biometrics-face; do
 done
 
 # --- Reap stale guest processes (прошлый возврат не удался?) ----------------
-# Признак гостя — $ROOTFS в /proc/<pid>/mountinfo (см. комментарий в
-# 50_return.sh: host-namespace не видит гостевых mount-ов, а /proc/mounts
-# может отдавать устаревший кэш). Иначе старые app-процессы держат loop-ы и
-# userdata.img, и 20_prepare не сможет его перемонтировать.
-for p in /proc/[0-9]*; do
-    _gpid=${p#/proc/}
+# НЕЛЬЗЯ искать гостя по подстроке "z9_stage" в mountinfo: 20_prepare.sh
+# монтирует rootfs/payload в HOST-namespace, поэтому такая строка есть у
+# каждого host-процесса (в 1.7.3 это привело к kill -9 host vold и
+# перезагрузке по reboot_on_failure). Точный признак контейнерного
+# mount-namespace — /postinstall: pivot_root в 40_inner.sh оставляет там
+# старый root; в host-namespace такой точки нет.
+for _gpid in $($BB grep -l " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null \
+        | $BB sed 's#^/proc/##; s#/mountinfo$##'); do
     [ "$_gpid" = "$$" ] && continue
-    # В mountinfo путь виден как "/local/tmp/z9_stage/..." (без /data),
-    # поэтому ищем по basename stage, а не по полному $ROOTFS.
-    $BB grep -q "z9_stage" "$p/mountinfo" 2>/dev/null || continue
-    echo "stale guest process $_gpid: killing"
+    echo "stale guest process $_gpid: killing $(tr '\0' ' ' < "/proc/$_gpid/cmdline" 2>/dev/null | cut -c1-80)"
     kill -9 "$_gpid" 2>/dev/null || true
 done
 sleep 1

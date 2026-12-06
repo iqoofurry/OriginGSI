@@ -28,6 +28,35 @@ export BB STAGE ROOTFS
 # APK: фиксируем время возврата host (длительность сессии).
 date +%s > "$STAGE/data/session_end" 2>/dev/null || true
 
+# --- Надёжное определение гостевых процессов -------------------------------
+# НЕЛЬЗЯ определять гостя по подстроке "z9_stage" в /proc/<pid>/mountinfo:
+# 20_prepare.sh монтирует rootfs и payload-loop'ы в HOST-namespace, поэтому
+# эта строка есть у КАЖДОГО host-процесса. В 1.7.3 такой фильтр вернул 965
+# процессов, kill -9 убил host vold, init сработал reboot_on_failure
+# (reason=vold-failed) и устройство перезагрузилось.
+# Точный признак контейнерного mount-namespace: pivot_root в 40_inner.sh
+# оставляет старый root смонтированным в /postinstall. В host-namespace
+# такой точки монтирования нет (20_prepare создаёт только $ROOTFS/postinstall
+# как каталог), поэтому совпасть с host-процессом фильтр не может.
+# is_guest_pid — та же проверка для одиночных PID (keystore2).
+# Проверено на устройстве (unshare+pivot_root dry-run): readlink/stat
+# /proc/<pid>/root в чужом mount-ns ненадёжны (возвращают "/" и не тот dev).
+# Поэтому вторичные признаки — /postinstall и loop-root из $STAGE.
+GUEST_LOOPS=" $($BB losetup -a 2>/dev/null | $BB grep -F "$STAGE/" | $BB cut -d: -f1 | $BB tr '\n' ' ')"
+
+is_guest_pid() {
+    _p=$1
+    case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_p" -gt 1 ] || return 1
+    [ "$_p" = "$$" ] && return 1
+    $BB grep -q " /postinstall " "/proc/$_p/mountinfo" 2>/dev/null && return 0
+    _src=$($BB awk '$5=="/" {print $10; exit}' "/proc/$_p/mountinfo" 2>/dev/null)
+    case "$GUEST_LOOPS" in
+        *" $_src "*) return 0 ;;
+    esac
+    return 1
+}
+
 # Весь вывод — в отдельный persistent-лог: после сброса видно, на каком шаге
 # мягкий возврат остановился. Раньше лог уходил только в volpanic.log.
 RLOG="$STAGE/data/return.log"
@@ -117,23 +146,30 @@ done
 # 2. Убиваем гостевые процессы.
 #    ЗАПРЕЩЕНО убивать по имени: vold, apexd, audioserver, cameraserver,
 #    media.player, vendor.* — они общие с host и не были остановлены.
-# Гостевые процессы ищем по mount-namespace, а не по `mount | grep $ROOTFS`:
-# контейнер делает pivot_root в СВОЁМ namespace, и в host-namespace гостевых
-# mount-ов не видно. Поэтому раньше GUEST_ACTIVE определялся по устаревшему
-# кэшу /proc/mounts и мог быть 0 — гостевые app-процессы выживали, держали
-# loop-устройства и память. Признак гостя: в /proc/<pid>/mountinfo есть
-# путь stage (mountinfo показывает его как "/local/tmp/z9_stage/...").
+# Гостевые процессы: один grep по всем mountinfo (быстро, ~1000 файлов).
 guest_pids() {
+    $BB grep -l " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null \
+        | $BB sed 's#^/proc/##; s#/mountinfo$##'
+}
+# Медленный резерв (на случай, если гость отмонтировал /postinstall):
+# проверяем корень каждого процесса. Запускаем только если контейнер
+# действительно смонтирован — иначе это лишние секунды при пустом возврате.
+guest_pids_slow() {
     for p in /proc/[0-9]*; do
-        _gpid=${p#/proc/}
-        [ "$_gpid" = "$$" ] && continue
-        # В mountinfo путь виден как "/local/tmp/z9_stage/..." (без /data).
-        $BB grep -q "z9_stage" "$p/mountinfo" 2>/dev/null && echo "$_gpid"
+        _g=${p#/proc/}
+        is_guest_pid "$_g" && echo "$_g"
     done
 }
 GPIDS=$(guest_pids)
+if [ -z "$GPIDS" ] && { $BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null \
+        || $BB losetup -a 2>/dev/null | $BB grep -qF "$USERDATA"; }; then
+    GPIDS=$(guest_pids_slow)
+fi
 if [ -n "$GPIDS" ]; then
     echo "guest processes: $(echo $GPIDS | wc -w) — останавливаю"
+    for gp in $GPIDS; do
+        echo "  kill $gp $(tr '\0' ' ' < "/proc/$gp/cmdline" 2>/dev/null | cut -c1-90)"
+    done
     kill -9 $GPIDS 2>/dev/null || true
     panel_on
     sleep 2
@@ -184,8 +220,7 @@ if [ -f "$STAGE/data/keystore_host_stopped" ]; then
     # случай добиваем только тот, что реально в гостевом namespace, чтобы
     # никогда не тронуть host-экземпляр.
     for kp in $(pidof keystore2 2>/dev/null); do
-        $BB grep -q "z9_stage" "/proc/$kp/mountinfo" 2>/dev/null \
-            && kill -9 "$kp" 2>/dev/null || true
+        is_guest_pid "$kp" && kill -9 "$kp" 2>/dev/null || true
     done
     sleep 1
     setprop ctl.start keystore2 2>/dev/null || echo "!!! ctl.start keystore2: отказ"
