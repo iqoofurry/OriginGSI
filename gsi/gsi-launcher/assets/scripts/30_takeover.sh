@@ -37,6 +37,23 @@ echo "=== LINEAGEOS 23 GSI CONTAINER ON IQOO Z9 TURBO — STARTING ==="
 # Метка нужна приложению, чтобы после возврата host показать длительность
 # сессии. Причина возврата пишется watchdog/volpanic в session_reason.
 mkdir -p "$STAGE/data" 2>/dev/null
+# Причина прошлой загрузки: PMIC_WATCHDOG_S2 = устройство ушло в suspend/S2
+# и его сбросил аппаратный watchdog (не наш скрипт и не SELinux).
+PREV_START=$(cat "$STAGE/data/session_start" 2>/dev/null)
+PREV_END=$(cat "$STAGE/data/session_end" 2>/dev/null)
+BOOTREASON=$(grep -o 'vivoboot.bootreason=[^ ]*' /proc/cmdline 2>/dev/null | head -n 1)
+[ -n "$BOOTREASON" ] || BOOTREASON="ro.boot.bootreason=$(getprop ro.boot.bootreason 2>/dev/null)"
+echo "$BOOTREASON" > "$STAGE/data/last_bootreason" 2>/dev/null
+getprop persist.sys.boot.reason.history > "$STAGE/data/bootreason_history.txt" 2>/dev/null
+rm -f "$STAGE/data/prev_session_crash" 2>/dev/null
+if [ -n "$PREV_START" ] && [ -z "$PREV_END" ]; then
+    case "$BOOTREASON" in
+        *WATCHDOG*|*watchdog*|*PMIC*|*HARD_RESET*)
+            echo "previous session ended by hardware watchdog: $BOOTREASON" \
+                > "$STAGE/data/prev_session_crash" 2>/dev/null
+            ;;
+    esac
+fi
 date +%s > "$STAGE/data/session_start" 2>/dev/null
 rm -f "$STAGE/data/session_end" "$STAGE/data/session_reason" 2>/dev/null
 
@@ -85,69 +102,70 @@ case "$BAT" in
        fi ;;
 esac
 
-# --- Блокировка suspend -----------------------------------------------------
-# PMIC-watchdog этого ядра сбрасывает устройство, когда гость уходит в
-# s2idle suspend (bootreason: PMIC_WATCHDOG_S2). Держим kernel-wakelock на
-# весь сеанс; 50_return.sh снимает его. Перед захватом чистим возможный
-# остаток от прошлого сбоя, чтобы не накапливать одинаковые имена.
-WL="z9_gsi_session"
-[ -w /sys/power/wake_unlock ] && echo "$WL" > /sys/power/wake_unlock 2>/dev/null
-if [ -w /sys/power/wake_lock ]; then
-    echo "$WL" > /sys/power/wake_lock 2>/dev/null && echo "suspend blocked: $WL"
-else
-    echo "WARN: /sys/power/wake_lock недоступен — suspend не заблокирован"
-fi
-
-# --- Отключение QCOM/Gunyah watchdog ---------------------------------------
-# На этом ядре gh-watchdog (bootreason PMIC_WATCHDOG_S2) сбрасывает
-# устройство примерно через минуту после выключения экрана в контейнере.
-# На время сессии деактивируем его. Обратно включает только перезагрузка:
-# запись 0 и rebind не работают (проверено).
-GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
-if [ -w "$GHW" ]; then
-    echo 1 > "$GHW" 2>/dev/null && echo "gh-watchdog disabled for session"
-else
-    echo "WARN: gh-watchdog disable node not found ($GHW)"
-fi
-
-# --- SELinux ---------------------------------------------------------------
-# [БЕЗОПАСНО для данных] Права на /dev/binder — MAC-запрет (не DAC):
-# surfaceflinger гостя падает с "Binder driver could not be opened".
-# Порядок: magiskpolicy/ksud (точечные правила) -> setenforce 0 (глобально).
-# Запоминаем исходный режим: 50_return вернёт Enforcing после host UI.
+# --- SELinux: только setenforce 0 -------------------------------------------
+# [БЕЗОПАСНО для данных] Права на /dev/binder гостевого surfaceflinger —
+# MAC-запрет (не DAC). Переписывать загруженную политику (magiskpolicy/ksud,
+# особенно "permissive *") НЕЛЬЗЯ: после этого в tombstones init FATAL
+# "cannot setexeccon('u:r:qti-testscripts:s0')" — vendor-тип пропадает из
+# политики, init не может запустить сервис. setenforce 0 снимает все MAC-
+# проверки, включая binder, и политику не трогает. Выполняется ДО захвата
+# /sys/power/wake_lock: запись в него в Enforcing блокируется SELinux.
+# Исходный режим запоминаем: 50_return вернёт Enforcing после host UI.
 if [ ! -f "$STAGE/data/orig_enforcing" ]; then
     [ "$(getenforce 2>/dev/null)" = "Enforcing" ] \
         && echo 1 > "$STAGE/data/orig_enforcing" 2>/dev/null || true
 fi
-selinux_prepare() {
-    if [ "$(getenforce 2>/dev/null)" != "Enforcing" ]; then
-        echo "SELinux: $(getenforce 2>/dev/null)"
-        return 0
+if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+    echo "setenforce 0 ... (runtime-only, откат в 50_return.sh)"
+    setenforce 0 2>/dev/null || true
+fi
+echo "SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
+
+# --- Блокировка suspend -----------------------------------------------------
+# Вторая линия защиты: держим kernel-wakelock «z9_gsi_session» на весь сеанс,
+# 50_return.sh снимает его. На этом ядре /sys/power/wake_lock учитывается
+# только при autosleep (его нет), поэтому suspend он может не блокировать —
+# основной фикс от PMIC_WATCHDOG_S2 находится ниже (gh-watchdog НЕ выключать).
+# Перед захватом чистим остаток от прошлого сбоя, чтобы не накапливать имена.
+WL="z9_gsi_session"
+WLOCK=/sys/power/wake_lock
+[ -w /sys/power/wake_unlock ] && echo "$WL" > /sys/power/wake_unlock 2>/dev/null
+if [ -w "$WLOCK" ]; then
+    echo "$WL" > "$WLOCK" 2>/dev/null
+    if $BB grep -qw "$WL" "$WLOCK" 2>/dev/null; then
+        echo "suspend blocked: $WL (verified in $WLOCK)"
+    else
+        echo "WARN: $WL записан, но не виден в $WLOCK — проверь kernel wakelocks"
     fi
-    for T in /data/adb/magisk/magiskpolicy /data/adb/ksu/bin/magiskpolicy \
-             /data/adb/ap/bin/magiskpolicy; do
-        if [ -x "$T" ]; then
-            echo "Applying sepolicy via $T ..."
-            "$T" --live "allow * * binder *" 2>/dev/null || true
-            "$T" --live "allow * * binderfs *" 2>/dev/null || true
-            "$T" --live "permissive *" 2>/dev/null || true
-        fi
-    done
-    K=$(which ksud 2>/dev/null || echo /data/adb/ksu/bin/ksud)
-    [ -x "$K" ] || K=/data/adb/ksud
-    if [ -x "$K" ]; then
-        echo "Applying sepolicy via $K ..."
-        "$K" sepolicy patch "allow * * binder *" 2>/dev/null || true
-        "$K" sepolicy patch "allow * * binderfs *" 2>/dev/null || true
-        "$K" sepolicy patch "permissive *" 2>/dev/null || true
-    fi
-    if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
-        echo "setenforce 0 ... (runtime-only, откат в 50_return.sh)"
-        setenforce 0 2>/dev/null || true
-    fi
-    echo "SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
-}
-selinux_prepare
+else
+    echo "WARN: $WLOCK недоступен — suspend не заблокирован"
+fi
+# Дополнительно выключаем autosleep: некоторые ядра игнорируют legacy
+# wakelock, если включён autosleep. Исходное значение вернёт 50_return.
+AUTO=/sys/power/autosleep
+if [ -w "$AUTO" ]; then
+    cat "$AUTO" > "$STAGE/data/orig_autosleep" 2>/dev/null
+    echo off > "$AUTO" 2>/dev/null \
+        && echo "autosleep=off (was $(cat "$STAGE/data/orig_autosleep" 2>/dev/null))"
+else
+    echo "autosleep: $AUTO недоступен"
+fi
+
+# --- QCOM/Gunyah watchdog: НЕ ВЫКЛЮЧАТЬ ------------------------------------
+# Разбор kmsg последней сессии: pet_watchdog писал каждые ~10 с, но ровно
+# после записи 1 в gh-watchdog/disable петтинг прекратился, и через ~10 минут
+# устройство сбросилось с vivoboot.bootreason=.../PMIC_WATCHDOG_S2.
+# Значит именно этот watchdog надо держать ВКЛЮЧЁННЫМ (disable=0), иначе
+# железо ресетится по таймауту. Никаких записей 1 здесь быть не должно.
+GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
+if [ -e "$GHW" ]; then
+    [ "$(cat "$GHW" 2>/dev/null)" = "1" ] && echo 0 > "$GHW" 2>/dev/null
+    echo "gh-watchdog: disable=$(cat "$GHW" 2>/dev/null) (0 = включён, обязателен)"
+else
+    echo "WARN: gh-watchdog disable node not found ($GHW)"
+fi
+
+# --- SELinux: переключён выше, перед захватом wakelock ---------------------
 
 # --- IMS gate ---------------------------------------------------------------
 # [БЕЗОПАСНО] имс-демон host (vivo imsd) держит регистрацию IMS модема —
@@ -542,7 +560,29 @@ while true; do
             fi
             DEF_IF=\$(ip route | grep -o 'dev [^ ]*' | head -n 1 | awk '{print \$2}')
             [ -n \"\$DEF_IF\" ] && ip route add default dev \"\$DEF_IF\" 2>/dev/null
-            $BB nsenter -t \$PID -m /system/bin/sm mount \"emulated;0\" 2>/dev/null
+            # Приводим /storage к стандартной раскладке внутри контейнера.
+            # sm mount хостового vold здесь бесполезен: он не знает гостевой
+            # emulated-том и отвечает usage. Каталоги/симлинки готовим сами.
+            $BB nsenter -t \$PID -m /system/bin/sh -c '
+                umount -l /storage/emulated 2>/dev/null
+                umount -l /storage/emulated/0 2>/dev/null
+                mkdir -p /storage/emulated/0 /storage/self
+                ln -sfn /storage/emulated/0 /storage/self/primary
+                mount --bind /data/media/0 /storage/emulated/0 2>/dev/null
+                mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null
+            '
+            # MediaProvider пополняет mAttachedVolumes через onScanVolume.
+            # Сам том виден благодаря патчу StorageManager (синтетический
+            # external_primary -> /storage/emulated/0).
+            for si in 1 2 3; do
+                $BB nsenter -t \$PID -m /system/bin/content call \
+                    --uri content://media --method scan_volume --arg external_primary 2>&1
+                sleep 1
+            done
+            # storage_diag.sh пишет в гостевой /data (userdata.img).
+            $BB nsenter -t \$PID -m /system/bin/sh -c '
+                /system/bin/sh /data/local/tmp/storage_diag.sh > /data/storage_diag.log 2>&1
+            '
             break
         fi
     fi

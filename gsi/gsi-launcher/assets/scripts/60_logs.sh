@@ -23,6 +23,20 @@ for f in zygote_stderr.log sf_stderr.log anim.log wificond.log \
 done
 cp -f /data/local/tmp/adb_watchdog.log "$LOGS/adb_watchdog.log" 2>/dev/null
 cp -f /data/local/tmp/ui_activator.log "$LOGS/ui_activator.log" 2>/dev/null
+cp -f "$GDATA/storage_diag.log" "$LOGS/storage_diag.log" 2>/dev/null \
+    || cp -f "$STAGE/data/storage_diag.log" "$LOGS/storage_diag.log" 2>/dev/null
+
+# Watchdog: подтверждаем, что gh-watchdog включён (disable=0) и pet_watchdog
+# продолжает писаться. Если disable=1, через ~10 минут будет PMIC_WATCHDOG_S2.
+{
+    echo "--- gh-watchdog ---"
+    GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
+    if [ -e "$GHW" ]; then echo "disable=$(cat "$GHW" 2>/dev/null)"; else echo "node not found"; fi
+    echo "--- kernel watchdog ---"
+    dmesg 2>/dev/null | grep -a -E "pet_watchdog|kick_watchdog|PMIC_WATCHDOG|watchdog" | tail -n 40
+    echo "--- bootreason ---"
+    grep -o 'vivoboot.bootreason=[^ ]*' /proc/cmdline 2>/dev/null
+} > "$LOGS/watchdog_diag.log" 2>/dev/null
 
 # logcat (host logd принимает и гостевые записи через /dev/socket/logdw)
 logcat -d -v threadtime > "$LOGS/logcat.txt" 2>/dev/null
@@ -38,6 +52,9 @@ logcat -d -b crash -v threadtime > "$LOGS/logcat_crash.txt" 2>/dev/null
     echo ""
     echo "--- binder / SELinux avc ---"
     logcat -d -v threadtime 2>/dev/null | grep -a -E "avc.*denied|binder" | head -n 200
+    echo ""
+    echo "--- StorageManager / MediaProvider / vold ---"
+    logcat -d -v threadtime 2>/dev/null | grep -a -E "StorageManagerService|StorageSessionController|MediaProvider|Volume external|vold" | tail -n 300
 } > "$LOGS/filtered.txt" 2>/dev/null
 
 # Tombstones host (read-only): смерти surfaceflinger попадают сюда

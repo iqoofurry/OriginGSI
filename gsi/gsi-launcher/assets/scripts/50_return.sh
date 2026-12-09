@@ -183,16 +183,11 @@ fi
 #     сброс по watchdog. ctl.start требует permissive.
 ORIG_ENF=$(cat "$STAGE/data/orig_enforcing" 2>/dev/null)
 if [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
-    if ! setenforce 0 2>/dev/null; then
-        for T in /data/adb/magisk/magiskpolicy /data/adb/ksu/bin/magiskpolicy \
-                 /data/adb/ap/bin/magiskpolicy; do
-            [ -x "$T" ] && "$T" --live "permissive *" 2>/dev/null || true
-        done
-        K=$(which ksud 2>/dev/null || echo /data/adb/ksu/bin/ksud)
-        [ -x "$K" ] || K=/data/adb/ksud
-        [ -x "$K" ] && "$K" sepolicy patch "permissive *" 2>/dev/null || true
-        setenforce 0 2>/dev/null || true
-    fi
+    # Только runtime-переключение. Патчить загруженную политику
+    # (magiskpolicy/ksud "permissive *") НЕЛЬЗЯ: после этого из политики
+    # пропадает vendor-домен qti-testscripts, init не может запустить
+    # сервис (setexeccon EINVAL) и в tombstones появляются SIGABRT.
+    setenforce 0 2>/dev/null || true
     echo "SELinux for ctl.start: $(getenforce 2>/dev/null || echo unknown)"
 fi
 
@@ -368,13 +363,25 @@ USBCFG=$(getprop persist.sys.usb.config 2>/dev/null)
 #    устройство может уйти в сон и его сбросит PMIC-watchdog.
 sleep 3
 panel_on
+# 7a. Возвращаем autosleep, который 30_takeover.sh выключал на сессию.
+AUTO=/sys/power/autosleep
+if [ -f "$STAGE/data/orig_autosleep" ] && [ -w "$AUTO" ]; then
+    ORIG_AUTO=$(cat "$STAGE/data/orig_autosleep" 2>/dev/null)
+    if [ -n "$ORIG_AUTO" ]; then
+        echo "$ORIG_AUTO" > "$AUTO" 2>/dev/null \
+            && echo "autosleep restored: $ORIG_AUTO"
+    fi
+    rm -f "$STAGE/data/orig_autosleep" 2>/dev/null
+fi
 [ -w /sys/power/wake_unlock ] && echo "z9_gsi_session" > /sys/power/wake_unlock 2>/dev/null || true
-# 7b. gh-watchdog ВРЕМЕННО НЕ включаем обратно. Попытка записать 0 во время
-#    мягкого возврата (host UI ещё инициализируется) приводила к сбросу
-#    устройства, хотя host почти поднялся. 30_takeover снова выключит его
-#    при следующем запуске; до перезагрузки он остаётся disabled.
+# 7b. gh-watchdog держим включённым (disable=0). Выключение останавливает
+#    петтинг и через ~10 минут железо сбрасывается по PMIC_WATCHDOG_S2
+#    (подтверждено kmsg предыдущей сессии).
 GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
-[ -e "$GHW" ] && echo "gh-watchdog: остаётся disabled до перезагрузки"
+if [ -e "$GHW" ]; then
+    [ "$(cat "$GHW" 2>/dev/null)" = "1" ] && echo 0 > "$GHW" 2>/dev/null
+    echo "gh-watchdog: disable=$(cat "$GHW" 2>/dev/null)"
+fi
 # 8. Возвращаем исходный SELinux. Восстанавливаем только если host изначально
 #    был Enforcing (флаг пишет 30_takeover.sh).
 if [ "$ORIG_ENF" = "1" ] && [ "$(getenforce 2>/dev/null)" = "Permissive" ]; then

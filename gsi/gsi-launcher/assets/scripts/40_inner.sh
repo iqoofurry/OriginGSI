@@ -48,12 +48,36 @@ mkdir -p /data/media/0/Android /data/media/0/Pictures/Screenshots \
 chown -R 1023:1023 /data/media 2>/dev/null || true
 chmod -R 777 /data/media 2>/dev/null || true
 $BB mount -t tmpfs tmpfs /storage 2>/dev/null || true
-mkdir -p /storage/emulated/0
+# Стандартная раскладка Android: /storage/emulated/0 и /storage/self/primary.
+# Без /storage/emulated/0 MediaProvider не может создать файл скриншота,
+# а без /storage/self/primary не работает путь /sdcard.
+mkdir -p /storage/emulated/0 /storage/self
+ln -sfn /storage/emulated/0 /storage/self/primary 2>/dev/null || true
 $BB mount --bind /data/media/0 /storage/emulated/0 2>/dev/null || true
 mkdir -p /mnt/user/0
 $BB mount -t tmpfs tmpfs /mnt/user/0 2>/dev/null || true
 mkdir -p /mnt/user/0/emulated
 $BB mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null || true
+echo "  storage checks: emulated0=$(grep -q ' /storage/emulated/0 ' /proc/self/mountinfo && echo bind-ok || echo MISSING)" \
+     "self=$(readlink /storage/self/primary 2>/dev/null)" \
+     "user0=$(grep -q ' /mnt/user/0/emulated ' /proc/self/mountinfo && echo bind-ok || echo MISSING)"
+
+cat > /data/local/tmp/storage_diag.sh <<'STORAGEDIAG'
+#!/system/bin/sh
+echo "=== storage diag $(date) ==="
+echo "-- sm list-volumes --"
+sm list-volumes all 2>&1
+echo "-- mountinfo --"
+grep -E ' /storage| /mnt/user| /data/media' /proc/self/mountinfo 2>&1
+echo "-- paths --"
+ls -la /storage /storage/emulated /storage/emulated/0 /storage/self/primary 2>&1 | head -n 40
+echo "-- props --"
+echo "init.svc.vold=$(getprop init.svc.vold)"
+echo "service check vold: $(service check vold 2>&1)"
+echo "-- media provider scan_volume --"
+content call --uri content://media --method scan_volume --arg external_primary 2>&1
+STORAGEDIAG
+chmod 755 /data/local/tmp/storage_diag.sh 2>/dev/null || true
 
 echo "[Pivoted Root] Binder-ноды (если host отдаёт только binderfs)..."
 # [БЕЗОПАСНО] создание symlink в /dev ВНУТРИ контейнерного namespace;
@@ -131,6 +155,22 @@ chmod 0700 /data/misc/keystore 2>/dev/null || true
 ulimit -l unlimited 2>/dev/null || true
 # Иначе keystore2 в фоновом потоке ждёт apexd.status (может упасть в panic).
 setprop keystore.module_hash.sent true 2>/dev/null || true
+# 30_takeover.sh гасит host keystore2, но если сервис всё ещё зарегистрирован
+# в servicemanager, гостевой экземпляр не сможет занять имена
+# android.security.* и разблокировка сломается. Гостевой ещё не запущен,
+# поэтому pidof keystore2 здесь — гарантированно host-процесс.
+i=0
+while service check android.security.maintenance >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+    HP=$(pidof keystore2 2>/dev/null)
+    [ -n "$HP" ] && kill -9 $HP 2>/dev/null || true
+    i=$((i + 1))
+    sleep 0.5
+done
+if service check android.security.maintenance >/dev/null 2>&1; then
+    echo "[Pivoted Root] !!! host keystore2 всё ещё в servicemanager — гостевой сервис не зарегистрируется"
+else
+    echo "[Pivoted Root] имена android.security.* свободны"
+fi
 # Host keystore2 остановлен в 30_takeover.sh, поэтому имена android.security.*
 # в servicemanager свободны. Гость создаёт свой SP и super keys в своей базе —
 # без пароля host и без ключей конкретного аппарата.
