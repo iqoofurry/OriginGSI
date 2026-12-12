@@ -1,5 +1,7 @@
 package com.iqoofurry.gsi;
 
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
@@ -15,6 +17,8 @@ import android.util.DisplayMetrics;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
@@ -54,6 +58,12 @@ public class MainActivity extends Activity {
     private boolean finishedNotified = false;
     private boolean logPolling = false;
 
+    /** Текущий цвет акцента, который плавно перетекает между карточками. */
+    private int animatedAccent = -1;
+    private ValueAnimator accentAnimator;
+    /** Пульсация точки в пилюле Root. */
+    private ValueAnimator rootPulse;
+
     private final Pipeline.Listener pipelineListener = new Pipeline.Listener() {
         @Override
         public void onPipelineChanged() {
@@ -85,7 +95,7 @@ public class MainActivity extends Activity {
                                 c.scroll.post(new Runnable() {
                                     @Override
                                     public void run() {
-                                        c.scroll.fullScroll(View.FOCUS_DOWN);
+                                        c.scroll.smoothScrollTo(0, c.logText.getBottom());
                                     }
                                 });
                             }
@@ -117,6 +127,7 @@ public class MainActivity extends Activity {
         int accent;
         boolean present;
         boolean ok;
+        boolean telemetryShown;
         long imageSize;
     }
 
@@ -141,12 +152,19 @@ public class MainActivity extends Activity {
         }
 
         buildCards();
+        if (!cards.isEmpty()) animatedAccent = cards.get(0).accent;
         setupHeader();
         setupCarousel();
         setupTabs();
         setupAction();
         updateTabs();
         updateAction();
+        cardsContainer.post(new Runnable() {
+            @Override
+            public void run() {
+                applyCardTransforms();
+            }
+        });
 
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
@@ -170,6 +188,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         Pipeline.removeListener(pipelineListener);
         logPolling = false;
+        if (rootPulse != null) rootPulse.cancel();
         super.onPause();
     }
 
@@ -297,6 +316,7 @@ public class MainActivity extends Activity {
 
     private void updateSelectionFromScroll() {
         if (cards.isEmpty() || carousel.getWidth() == 0) return;
+        applyCardTransforms();
         int center = carousel.getScrollX() + carousel.getWidth() / 2;
         int best = 0;
         int bestDist = Integer.MAX_VALUE;
@@ -311,8 +331,35 @@ public class MainActivity extends Activity {
         }
         if (best != selectedIndex) {
             selectedIndex = best;
+            animateAccentTo(cards.get(best).accent);
             updateTabs();
             updateAction();
+        }
+    }
+
+    /**
+     * Живая карусель: боковые карточки чуть уменьшены и затемнены, а логотип
+     * внутри получает параллакс-сдвиг в сторону, противоположную движению
+     * карточки к центру.
+     */
+    private void applyCardTransforms() {
+        if (cards.isEmpty() || carousel.getWidth() == 0) return;
+        float half = carousel.getWidth() / 2f;
+        float center = carousel.getScrollX() + half;
+        float maxShift = dp(18);
+
+        for (Card c : cards) {
+            View v = c.root;
+            float cardCenter = v.getLeft() + v.getWidth() / 2f;
+            float dist = cardCenter - center;
+            float ratio = Math.min(1f, Math.abs(dist) / Math.max(1f, half));
+
+            float scale = 1f - 0.08f * ratio;
+            float alpha = 1f - 0.35f * ratio;
+            v.setScaleX(scale);
+            v.setScaleY(scale);
+            v.setAlpha(alpha);
+            c.logo.setTranslationX(maxShift * ratio * (dist >= 0 ? 1f : -1f));
         }
     }
 
@@ -335,6 +382,7 @@ public class MainActivity extends Activity {
 
     private void selectCard(int index, boolean scroll) {
         if (index < 0 || index >= cards.size()) return;
+        if (index != selectedIndex) animateAccentTo(cards.get(index).accent);
         selectedIndex = index;
         updateTabs();
         updateAction();
@@ -352,10 +400,12 @@ public class MainActivity extends Activity {
 
     private void setupHeader() {
         ImageButton settings = findViewById(R.id.btn_settings);
+        addPressScale(settings);
         settings.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+                overridePendingTransition(0, 0);
             }
         });
         rootPill.setOnClickListener(new View.OnClickListener() {
@@ -384,6 +434,33 @@ public class MainActivity extends Activity {
         rootPill.setText(ok ? R.string.root_ok : R.string.root_no);
         rootPill.setTextColor(getColorCompat(ok ? R.color.ok : R.color.warn));
         rootPill.setBackgroundResource(ok ? R.drawable.pill_root_ok : R.drawable.pill_root_no);
+
+        // Точка — отдельный compound drawable, поэтому пульсирует только она,
+        // а текст и фон пилюли остаются неподвижными.
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(getColorCompat(ok ? R.color.ok : R.color.warn));
+        int size = dp(8);
+        dot.setSize(size, size);
+        rootPill.setCompoundDrawablePadding(dp(6));
+        rootPill.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null);
+
+        if (rootPulse != null) rootPulse.cancel();
+        if (ok) {
+            rootPulse = ValueAnimator.ofInt(255, 89);
+            rootPulse.setDuration(1400);
+            rootPulse.setRepeatCount(ValueAnimator.INFINITE);
+            rootPulse.setRepeatMode(ValueAnimator.REVERSE);
+            rootPulse.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator a) {
+                    dot.setAlpha((Integer) a.getAnimatedValue());
+                }
+            });
+            rootPulse.start();
+        } else {
+            dot.setAlpha(255);
+        }
     }
 
     private void setupTabs() {
@@ -404,8 +481,9 @@ public class MainActivity extends Activity {
         TextView[] tabs = {tabLineage, tabGapps, tabEvox};
         for (int i = 0; i < tabs.length; i++) {
             boolean on = i == selectedIndex;
-            Card c = cards.isEmpty() ? null : cards.get(Math.min(i, cards.size() - 1));
-            int accent = c == null ? Color.parseColor("#167C80") : c.accent;
+            int accent = animatedAccent >= 0
+                    ? animatedAccent
+                    : Color.parseColor("#167C80");
             tabs[i].setBackground(on
                     ? roundRect(withAlpha(accent, 0x3A), 50, withAlpha(accent, 0x99), 1)
                     : getDrawableCompat(R.drawable.tab_unselected));
@@ -413,9 +491,41 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void animateAccentTo(int target) {
+        if (animatedAccent < 0) {
+            animatedAccent = target;
+            return;
+        }
+        if (accentAnimator != null) accentAnimator.cancel();
+        if (animatedAccent == target) return;
+
+        accentAnimator = ValueAnimator.ofObject(new ArgbEvaluator(), animatedAccent, target);
+        accentAnimator.setDuration(260);
+        accentAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator a) {
+                animatedAccent = (Integer) a.getAnimatedValue();
+                updateTabs();
+                applyAccentToAction();
+            }
+        });
+        accentAnimator.start();
+    }
+
+    private void applyAccentToAction() {
+        Card c = selectedCard();
+        if (c == null || Pipeline.running || !"0".equals(status.get("root"))) return;
+        if (c.ok) {
+            actionBtn.setBackground(roundRect(animatedAccent, 16, 0, 0));
+        } else {
+            actionBtn.setBackground(roundRect(withAlpha(animatedAccent, 0xE6), 16, 0, 0));
+        }
+    }
+
     // ------------------------------------------------------------- action
 
     private void setupAction() {
+        addPressScale(actionBtn);
         actionBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -464,6 +574,7 @@ public class MainActivity extends Activity {
         }
         actionBtn.setEnabled(root);
         actionBtn.setTextColor(Color.WHITE);
+        int accent = animatedAccent >= 0 ? animatedAccent : c.accent;
         if (!root) {
             actionBtn.setText("Нужен root");
             actionBtn.setBackground(roundRect(Color.parseColor("#1A1D24"), 16,
@@ -471,10 +582,10 @@ public class MainActivity extends Activity {
             actionBtn.setTextColor(getColorCompat(R.color.text_dim));
         } else if (c.ok) {
             actionBtn.setText(R.string.btn_start);
-            actionBtn.setBackground(roundRect(c.accent, 16, 0, 0));
+            actionBtn.setBackground(roundRect(accent, 16, 0, 0));
         } else {
             actionBtn.setText(R.string.btn_download);
-            actionBtn.setBackground(roundRect(withAlpha(c.accent, 0xE6), 16, 0, 0));
+            actionBtn.setBackground(roundRect(withAlpha(accent, 0xE6), 16, 0, 0));
         }
     }
 
@@ -561,8 +672,7 @@ public class MainActivity extends Activity {
         Pipeline.success = false;
         Pipeline.error = "";
         c.scroll.setVisibility(View.GONE);
-        resetLogo(c);
-        c.telemetry.setVisibility(View.VISIBLE);
+        showTelemetry(c);
         c.progress.setIndeterminate(true);
         c.percent.setText("Подготовка…");
         c.speed.setText("");
@@ -589,7 +699,7 @@ public class MainActivity extends Activity {
         if (running) {
             finishedNotified = false;
             if (c != null) {
-                c.telemetry.setVisibility(View.VISIBLE);
+                if (c.telemetry.getVisibility() != View.VISIBLE) showTelemetry(c);
                 if (Pipeline.percent >= 0) {
                     c.progress.setIndeterminate(false);
                     c.progress.setProgress(Pipeline.percent);
@@ -614,7 +724,7 @@ public class MainActivity extends Activity {
         if (c != null) {
             if (c.telemetry != null) {
                 c.progress.setIndeterminate(false);
-                c.telemetry.setVisibility(View.GONE);
+                if (c.telemetryShown) hideTelemetry(c);
             }
         }
 
@@ -663,7 +773,6 @@ public class MainActivity extends Activity {
         toast("Запуск сессии…");
         c.telemetry.setVisibility(View.GONE);
         showTerminal(c);
-        animateLogoOut(c);
 
         executor.execute(new Runnable() {
             @Override
@@ -710,18 +819,67 @@ public class MainActivity extends Activity {
         ui.postDelayed(logPoller, 2000);
     }
 
-    private void showTerminal(Card c) {
-        c.logo.animate().translationY(-dp(90)).scaleX(0.55f).scaleY(0.55f)
-                .alpha(0.15f).setDuration(300).start();
-        c.scroll.setAlpha(0f);
-        c.scroll.setVisibility(View.VISIBLE);
-        c.scroll.animate().alpha(1f).setDuration(300).start();
-        c.logText.setText("Запуск контейнера…\n");
+    private void showTelemetry(Card c) {
+        c.telemetryShown = true;
+        c.telemetry.animate().cancel();
+        c.telemetry.setVisibility(View.VISIBLE);
+        c.telemetry.setAlpha(0f);
+        c.telemetry.setTranslationY(dp(20));
+        c.telemetry.animate().alpha(1f).translationY(0f)
+                .setDuration(250)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+
+        c.logo.animate().cancel();
+        c.logo.animate().translationY(-dp(28)).scaleX(0.85f).scaleY(0.85f)
+                .setDuration(250)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
     }
 
-    private void animateLogoOut(Card c) {
-        c.logo.animate().translationY(-dp(90)).scaleX(0.55f).scaleY(0.55f)
-                .alpha(0.15f).setDuration(300).start();
+    private void hideTelemetry(Card c) {
+        c.telemetryShown = false;
+        c.telemetry.animate().cancel();
+        c.telemetry.animate().alpha(0f).translationY(dp(20))
+                .setDuration(180)
+                .withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        c.telemetry.setVisibility(View.GONE);
+                        c.telemetry.setAlpha(1f);
+                        c.telemetry.setTranslationY(0f);
+                    }
+                })
+                .start();
+        resetLogo(c);
+    }
+
+    private void showTerminal(Card c) {
+        c.telemetryShown = false;
+        c.telemetry.animate().cancel();
+        c.telemetry.setVisibility(View.GONE);
+        c.telemetry.setAlpha(1f);
+        c.telemetry.setTranslationY(0f);
+
+        View parent = (View) c.logo.getParent();
+        float targetY = -Math.max(0f,
+                (parent.getHeight() - c.logo.getHeight()) / 2f - dp(8));
+        c.logo.animate().cancel();
+        c.logo.animate().translationY(targetY).scaleX(0.45f).scaleY(0.45f)
+                .setDuration(320)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+
+        c.scroll.animate().cancel();
+        c.scroll.setVisibility(View.VISIBLE);
+        c.scroll.setAlpha(0f);
+        c.scroll.setScaleY(0.9f);
+        c.scroll.setPivotY(parent.getHeight());
+        c.scroll.animate().alpha(1f).scaleY(1f)
+                .setDuration(320)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+        c.logText.setText("Запуск контейнера…\n");
     }
 
     private void resetCardLogos() {
@@ -734,6 +892,7 @@ public class MainActivity extends Activity {
     private void resetLogo(Card c) {
         c.logo.animate().cancel();
         c.logo.setTranslationY(0f);
+        c.logo.setTranslationX(0f);
         c.logo.setScaleX(1f);
         c.logo.setScaleY(1f);
         c.logo.setAlpha(1f);
@@ -749,7 +908,7 @@ public class MainActivity extends Activity {
                 c.scroll.post(new Runnable() {
                     @Override
                     public void run() {
-                        c.scroll.fullScroll(View.FOCUS_DOWN);
+                        c.scroll.smoothScrollTo(0, c.logText.getBottom());
                     }
                 });
             }
@@ -761,6 +920,31 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------- utils
+
+    /** Лёгкое сжатие при нажатии и пружинистый возврат при отпускании. */
+    private void addPressScale(final View v) {
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        view.animate().scaleX(0.96f).scaleY(0.96f)
+                                .setDuration(90)
+                                .setInterpolator(new DecelerateInterpolator())
+                                .start();
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        view.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(180)
+                                .setInterpolator(new OvershootInterpolator(2f))
+                                .start();
+                        break;
+                }
+                return false;
+            }
+        });
+    }
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);

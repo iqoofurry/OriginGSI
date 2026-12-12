@@ -7,6 +7,8 @@ import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.View;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
 import android.widget.ImageButton;
 import android.widget.TextView;
@@ -31,6 +33,9 @@ public class SettingsActivity extends Activity {
     private TextView size32;
     private int selectedGb = 16;
     private GsiInfo info;
+    private View settingsDim;
+    private View settingsPanel;
+    private boolean closing;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -42,12 +47,31 @@ public class SettingsActivity extends Activity {
         size16 = findViewById(R.id.size_16);
         size24 = findViewById(R.id.size_24);
         size32 = findViewById(R.id.size_32);
+        settingsDim = findViewById(R.id.settings_dim);
+        settingsPanel = findViewById(R.id.settings_panel);
         ImageButton back = findViewById(R.id.btn_back);
+
+        settingsPanel.post(new Runnable() {
+            @Override
+            public void run() {
+                int h = settingsPanel.getHeight();
+                if (h <= 0) h = getResources().getDisplayMetrics().heightPixels;
+                settingsPanel.setTranslationY(h);
+                settingsDim.setAlpha(0f);
+                settingsPanel.animate().translationY(0f)
+                        .setDuration(280)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+                settingsDim.animate().alpha(1f)
+                        .setDuration(220)
+                        .start();
+            }
+        });
 
         back.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                finish();
+                closeSettings();
             }
         });
 
@@ -99,6 +123,30 @@ public class SettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
+    }
+
+    @Override
+    public void onBackPressed() {
+        closeSettings();
+    }
+
+    private void closeSettings() {
+        if (closing) return;
+        closing = true;
+        int h = settingsPanel.getHeight();
+        if (h <= 0) h = getResources().getDisplayMetrics().heightPixels;
+        settingsPanel.animate().translationY(h)
+                .setDuration(240)
+                .setInterpolator(new AccelerateInterpolator())
+                .withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        overridePendingTransition(0, 0);
+                        finish();
+                    }
+                })
+                .start();
+        settingsDim.animate().alpha(0f).setDuration(200).start();
     }
 
     // ------------------------------------------------------------- status

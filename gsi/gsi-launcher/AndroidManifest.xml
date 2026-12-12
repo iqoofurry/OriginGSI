@@ -34,6 +34,7 @@
         <activity
             android:name=".SettingsActivity"
             android:exported="false"
+            android:theme="@style/SettingsTheme"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <service

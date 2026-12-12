@@ -3,8 +3,8 @@
     <string name="app_name">OriginGSI</string>
     <string name="header_title">OriginGSI</string>
     <string name="settings_title">Настройки</string>
-    <string name="root_ok">● Root OK</string>
-    <string name="root_no">● No Root</string>
+    <string name="root_ok">Root OK</string>
+    <string name="root_no">No Root</string>
     <string name="btn_download">Скачать образ</string>
     <string name="btn_start">Проверить и запустить</string>
     <string name="btn_cancel">Отмена</string>
