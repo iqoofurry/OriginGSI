@@ -201,11 +201,8 @@ public class SettingsActivity extends Activity {
                         if (ok) {
                             selectedGb = gb;
                             updateSizeChips();
-                            toast("Размер гостевого образа: " + gb + " ГБ");
-                            refresh();
-                        } else {
-                            toast("Не удалось сохранить размер");
                         }
+                        refresh();
                     }
                 });
             }

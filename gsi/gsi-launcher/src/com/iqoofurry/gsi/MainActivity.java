@@ -361,7 +361,6 @@ public class MainActivity extends Activity {
         rootPill.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                toast("Проверяю root…");
                 executor.execute(new Runnable() {
                     @Override
                     public void run() {
@@ -372,7 +371,6 @@ public class MainActivity extends Activity {
                                 status.put("root", ok ? "0" : "");
                                 renderRootPill(ok);
                                 updateAction();
-                                toast(ok ? "Root доступен" : "Root не ответил");
                             }
                         });
                     }
