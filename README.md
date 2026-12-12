@@ -32,7 +32,7 @@ zygote и приложения — гостевыми. Управление вы
 - Образ, payload и логи — в `/data/local/tmp/z9_stage`; кэш загрузки —
   в приватном каталоге приложения. Стоковые данные не изменяются.
 
-Текущая версия APK: **1.7.6** (`versionCode 23`), пакет `com.iqoofurry.gsi`.
+Текущая версия APK: **1.7.8** (`versionCode 34`), пакет `com.iqoofurry.gsi`.
 
 ---
 
@@ -230,7 +230,19 @@ OriginOS (host)
 
 ## Дорожная карта
 
-- **1.7.6** (текущая) — починено эмулированное хранилище: `StorageManager`
+- **1.7.8** (текущая) — устранён сброс устройства через ~6 минут сессии.
+  Причина — `vivo_daemon` (HangVivo): при пропаже host `system_server` он
+  взводит PMIC-watchdog (`vivo_wdt_monitor_start:0x03|300` +
+  `pmic_wdt_enable:0x03|300`, пет `120/100 ×3`), и `init`-disable уже не
+  спасает. На сессию демон переводится в `SIGSTOP`, suppressor следит за
+  перезапуском, `50_return.sh` делает `SIGCONT` только после подъёма host
+  `system_server`. `gh-watchdog` наоборот держится включённым (`disable=0`):
+  upstream `echo 1` останавливает петтинг и сам приводит к
+  `PMIC_WATCHDOG_S2`. Отдельный `wdog_guard.sh` удалён. Проверено: 20.5 мин
+  сессии, ни одного взвода watchdog, возврат штатный.
+- **1.7.7** — промежуточная сборка (`versionCode 33`): тот же фикс
+  `vivo_daemon`, плюс документация разбора в `STATUS.md`.
+- **1.7.6** — починено эмулированное хранилище: `StorageManager`
   при отсутствии primary-тома добавляет синтетический `external_primary`
   (`emulated;0` → `/storage/emulated/0`), поэтому `MediaProvider` находит
   том (`scan_volume` больше не бросает `Volume external_primary not found`),

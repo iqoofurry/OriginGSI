@@ -12,11 +12,11 @@
 
 - Локальный репозиторий: `/home/vsx0m/Проекты/gsi`.
 - Наш коммит/тег: `9437e97` / `v1.7.6` (versionCode 23), но манифест и
-  `build_apk.sh` подняты до **1.7.7 / versionCode 33** — иначе не встаёт поверх
+  `build_apk.sh` подняты до **1.7.8 / versionCode 34** — иначе не встаёт поверх
   upstream 1.8.10 (versionCode 32).
-- На устройстве **наш APK 1.7.7** (versionCode 33, подпись .debug.keystore
+- На устройстве **наш APK 1.7.8** (versionCode 34, подпись .debug.keystore
   совпадает с прежней), sha256 последней сборки
-  `7ec71a62d8cde588414e61856be3f4da61e828543bacd47c9df396e0edbd46b7`.
+  `1854139475ee665394e08a2af3a4042e85099b97f62a3f16a8b0a105e2e2d91e`.
   Payload в `/data/local/tmp/z9_stage` раскатан из APK
   (`30_takeover.sh` sha256 `f5fdd0e041c7ca76d84c85dabf31c3a0713f858385621c5912e2f7d8999174ce`,
   `50_return.sh` sha256 `4d640a012c52f229df473168c06c711ff64d1297445bb8ab52c601a36895654d`),
@@ -243,7 +243,7 @@ md5 `84fc7ea9…`) выполнял перезапуск `system_suspend` — э
 
 Сделано в этой итерации:
 
-1. ~~Собрать APK и поставить поверх 1.8.10~~ → собран 1.7.7 / versionCode 33,
+1. ~~Собрать APK и поставить поверх 1.8.10~~ → собран 1.7.8 / versionCode 34,
    установлен, payload раскатан, образ LineageOS импортирован.
 2. ~~Запустить сессию~~ → запущена, гость загрузился, оба прежних фикса
    (`SurfaceFlingerAIDL`-гейт, `system_suspend` не трогаем) на месте.

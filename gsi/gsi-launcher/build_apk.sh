@@ -72,8 +72,8 @@ echo "=== aapt2 link ==="
     --java build/gen \
     --min-sdk-version 26 \
     --target-sdk-version 34 \
-    --version-code 33 \
-    --version-name 1.7.7 \
+    --version-code 34 \
+    --version-name 1.7.8 \
     build/res.zip
 
 echo "=== javac ==="
