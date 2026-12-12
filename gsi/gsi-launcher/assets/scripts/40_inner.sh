@@ -28,6 +28,27 @@ export PATH=/system/bin:/system/xbin
 # После pivot старый $BB (/data/adb/...) не существует — перевычисляем.
 BB=$(which busybox 2>/dev/null || true)
 [ -x "$BB" ] || BB=/system/xbin/busybox
+if [ -s /data/origing-si/guest_sdk ]; then BB=/data/origing-si/busybox; fi
+
+if [ -s /data/origing-si/guest_sdk ]; then
+    # Гостевой launcher (SDK 37) должен создать СВОИ zygote-сокеты. Держим
+    # их в приватном tmpfs, иначе bind уходит в унаследованный host /dev.
+    $BB mount --make-rprivate /dev || exit 1
+    $BB mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /dev/socket || exit 1
+    $BB awk '
+        $5 == "/dev/socket" { private_tmpfs = ($7 == "-" && $8 == "tmpfs") }
+        END { exit !private_tmpfs }
+    ' /proc/self/mountinfo || { echo "FATAL: tmpfs гостевых сокетов не подтверждён"; exit 1; }
+
+    for s in logdw logd property_service netd mdns lmkd; do
+        [ -S "/postinstall/dev/socket/$s" ] || continue
+        : > "/dev/socket/$s"
+        $BB mount --bind "/postinstall/dev/socket/$s" "/dev/socket/$s" || exit 1
+    done
+
+    $BB mount --make-rprivate /postinstall || exit 1
+    $BB umount -l /postinstall || exit 1
+fi
 
 echo "[Pivoted Root] /data_mirror для гостевого зигота-изолирования..."
 # [БЕЗОПАСНО] всё внутри guest /data (staged)
@@ -354,5 +375,8 @@ echo "[Pivoted Root] Cleaning stale zygote sockets..."
 # init host пересоздаст их при перезапуске сервиса.
 rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
 
-echo "[Pivoted Root] Launching LineageOS Zygote & SystemServer via zygote_exec..."
+echo "[Pivoted Root] Launching guest Zygote & SystemServer via zygote_exec..."
+if [ -s /data/origing-si/guest_sdk ]; then
+    exec /system/bin/sh /data/origing-si/guest_classpath.sh "$(cat /data/origing-si/guest_sdk)" /data/zygote_exec
+fi
 exec /data/zygote_exec

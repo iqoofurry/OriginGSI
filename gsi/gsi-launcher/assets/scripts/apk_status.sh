@@ -14,14 +14,29 @@ echo "battery=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null | tr -d
 echo "host_ui=$(pidof surfaceflinger >/dev/null 2>&1 && echo 1 || echo 0)"
 echo "stage=$([ -d "$STAGE" ] && echo 1 || echo 0)"
 echo "sevenzip=$([ -x "$STAGE/7zz" ] && echo 1 || echo 0)"
-echo "image_present=$([ -f "$STAGE/system.raw" ] && echo 1 || echo 0)"
-echo "image_size=$(stat -c%s "$STAGE/system.raw" 2>/dev/null)"
-echo "image_verified=$(cat "$STAGE/.image_verified" 2>/dev/null | tr -d ' \r')"
-echo "userdata_present=$([ -f "$STAGE/userdata.img" ] && echo 1 || echo 0)"
-echo "userdata_size=$(stat -c%s "$STAGE/userdata.img" 2>/dev/null)"
-echo "userdata_used_kb=$(du -k "$STAGE/userdata.img" 2>/dev/null | awk '{print $1}')"
-echo "userdata_dirty=$([ -f "$STAGE/userdata_dirty" ] && echo 1 || echo 0)"
-echo "session_start=$(cat "$STAGE/data/session_start" 2>/dev/null | tr -d ' \r')"
-echo "session_end=$(cat "$STAGE/data/session_end" 2>/dev/null | tr -d ' \r')"
+echo "active_system=$(cat "$STAGE/active_system" 2>/dev/null | tr -d ' \r\n')"
+echo "active_userdata=$(cat "$STAGE/active_userdata" 2>/dev/null | tr -d ' \r\n')"
+
+for id in lineage-vanilla lineage-gapps evox; do
+    key=$(echo "$id" | tr '-' '_')
+    d="$STAGE/images/$id"
+    echo "img_${key}_present=$([ -f "$d/system.raw" ] && echo 1 || echo 0)"
+    echo "img_${key}_size=$(stat -c%s "$d/system.raw" 2>/dev/null)"
+    echo "img_${key}_verified=$(cat "$d/.image_verified" 2>/dev/null | tr -d ' \r')"
+    echo "img_${key}_dir_kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')"
+done
+
+UNAME=$(cat "$STAGE/active_userdata" 2>/dev/null | tr -d ' \r\n')
+case "$UNAME" in userdata-lineage|userdata-evox) ;; *) UNAME=userdata-lineage ;; esac
+U="$STAGE/$UNAME.img"
+echo "userdata_name=$UNAME"
+echo "userdata_present=$([ -f "$U" ] && echo 1 || echo 0)"
+echo "userdata_size=$(stat -c%s "$U" 2>/dev/null)"
+echo "userdata_used_kb=$(du -k "$U" 2>/dev/null | awk '{print $1}')"
+echo "userdata_dirty=$([ -f "$STAGE/${UNAME}_dirty" ] && echo 1 || echo 0)"
+echo "userdata_target_gb=$(cat "$STAGE/userdata_size_gb" 2>/dev/null | tr -d ' \r\n')"
+
+echo "session_start=$(cat "$STAGE/data/session_start" 2>/dev/null | tr -d ' \r\n')"
+echo "session_end=$(cat "$STAGE/data/session_end" 2>/dev/null | tr -d ' \r\n')"
 echo "session_reason=$(cat "$STAGE/data/session_reason" 2>/dev/null | tr -d '\r\n')"
 echo "active_guest=$([ -f "$STAGE/data/session_start" ] && [ ! -f "$STAGE/data/session_end" ] && echo 1 || echo 0)"

@@ -123,18 +123,21 @@ dumpsys fingerprint 2>/dev/null | head -n 25
 
 # --- гостевая /data: sparse ext4 -------------------------------------------
 say ""
-say "--- guest userdata.img ---"
-if [ -f "$STAGE/userdata.img" ]; then
-    ls -lh "$STAGE/userdata.img" 2>/dev/null
-    say "logical_size=$(stat -c%s "$STAGE/userdata.img" 2>/dev/null)"
-    say "allocated=$(du -h "$STAGE/userdata.img" 2>/dev/null | awk '{print $1}')"
-    say "dirty=$([ -f "$STAGE/userdata_dirty" ] && echo yes || echo no)"
+say "--- guest userdata ---"
+USERDATA_NAME=$(cat "$STAGE/data/session_userdata" 2>/dev/null)
+case "$USERDATA_NAME" in userdata-lineage|userdata-evox) ;; *) USERDATA_NAME=userdata-lineage ;; esac
+USERDATA="$STAGE/$USERDATA_NAME.img"
+if [ -f "$USERDATA" ]; then
+    ls -lh "$USERDATA" 2>/dev/null
+    say "logical_size=$(stat -c%s "$USERDATA" 2>/dev/null)"
+    say "allocated=$(du -h "$USERDATA" 2>/dev/null | awk '{print $1}')"
+    say "dirty=$([ -f "$STAGE/${USERDATA_NAME}_dirty" ] && echo yes || echo no)"
     say "loops:"
-    $BB losetup -a 2>/dev/null | grep -F "$STAGE/userdata.img" | sed 's/^/  /'
+    $BB losetup -a 2>/dev/null | grep -F "$USERDATA" | sed 's/^/  /'
     say "mount:"
     grep "$STAGE/rootfs/data" /proc/self/mountinfo 2>/dev/null | sed 's/^/  /'
 else
-    say "userdata.img отсутствует (будет создан при первом запуске)"
+    say "userdata отсутствует (будет создан при первом запуске)"
 fi
 
 # --- дисковое место ----------------------------------------------------------

@@ -14,6 +14,7 @@ import android.os.IBinder;
 public class PipelineService extends Service {
 
     public static final String ACTION_PREPARE = "com.iqoofurry.gsi.PREPARE";
+    public static final String EXTRA_SYSTEM = "system";
     private static final String CHANNEL = "prepare";
     private static final int NOTIF_ID = 41;
 
@@ -40,13 +41,14 @@ public class PipelineService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
+        final String systemId = intent != null ? intent.getStringExtra(EXTRA_SYSTEM) : null;
         if (ACTION_PREPARE.equals(action)) {
             startForeground(NOTIF_ID, buildNotification(this, "Подготовка GSI…", 0));
             new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        Pipeline.runPrepare(PipelineService.this);
+                        Pipeline.runPrepare(PipelineService.this, systemId);
                     } finally {
                         updateNotification();
                         stopForeground(true);

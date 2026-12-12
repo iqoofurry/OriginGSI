@@ -18,18 +18,43 @@
 # =====================================================================
 STAGE="/data/local/tmp/z9_stage"
 ROOTFS="$STAGE/rootfs"
-# Гостевая /data — отдельный sparse ext4-образ (1.7.0+).
-USERDATA="$STAGE/userdata.img"
-USERDATA_BYTES="${USERDATA_BYTES:-17179869184}"   # 16 GiB
+# Активная система и её данные. Образы лежат в images/<id>/system.raw,
+# набор патчей — в profiles/<lineage|evox>.
+ACTIVE=$(cat "$STAGE/active_system" 2>/dev/null | tr -d ' \r\n')
+case "$ACTIVE" in
+    lineage-vanilla|lineage-gapps|evox) ;;
+    *) ACTIVE=lineage-vanilla ;;
+esac
+case "$ACTIVE" in
+    evox) PROFILE=evox; UNAME=userdata-evox ;;
+    *)    PROFILE=lineage; UNAME=userdata-lineage ;;
+esac
+PATCH_DIR="$STAGE/profiles/$PROFILE"
+[ -d "$PATCH_DIR" ] || PATCH_DIR="$STAGE"
+IMAGE="$STAGE/images/$ACTIVE/system.raw"
+# Гостевая /data — отдельный sparse ext4-образ (1.7.0+), общий для
+# Lineage Vanilla/GApps и отдельный для Evolution X.
+USERDATA="$STAGE/$UNAME.img"
+DIRTY="$STAGE/${UNAME}_dirty"
+GUI_GB=$(cat "$STAGE/userdata_size_gb" 2>/dev/null | tr -d ' \r')
+case "$GUI_GB" in 16|24|32) ;; *) GUI_GB=16 ;; esac
+USERDATA_BYTES="${USERDATA_BYTES:-$((GUI_GB * 1024 * 1024 * 1024))}"   # 16/24/32 GiB
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
 [ -x "$BB" ] || { echo "FATAL: busybox не найден"; exit 1; }
+RP=$(which resetprop 2>/dev/null)
+[ -x "$RP" ] || for c in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop; do
+    [ -x "$c" ] && RP="$c" && break
+done
+# shellcheck source=apex_payload.sh
+[ -f "$STAGE/apex_payload.sh" ] && . "$STAGE/apex_payload.sh"
 
 [ "$(id -u)" = 0 ] || { echo "FATAL: нужен root"; exit 1; }
 # Страховка: stage должен быть ровно там, где задумано.
 [ "$STAGE" = "/data/local/tmp/z9_stage" ] || { echo "FATAL: STAGE изменён"; exit 1; }
 # Host-контроль (session_*, pid-файлы, логи) остаётся в $STAGE/data.
 mkdir -p "$STAGE/data" 2>/dev/null || true
+printf '%s\n' "$UNAME" > "$STAGE/data/session_userdata" 2>/dev/null || true
 
 echo "=== 0. Host leak repair (mount-протечки прошлых сессий) ==="
 # [БЕЗОПАСНО] снимаем ТОЛЬКО mount-ы, чей backing лежит в $STAGE и чья точка
@@ -100,7 +125,7 @@ fi
 
 mkdir -p "$ROOTFS"
 if ! $BB mount | grep -q "$ROOTFS "; then
-    for l in $($BB losetup -a 2>/dev/null | grep "system.raw" | cut -d: -f1); do
+    for l in $($BB losetup -a 2>/dev/null | grep -F "$IMAGE" | cut -d: -f1); do
         $BB losetup -d "$l" 2>/dev/null || true
     done
     LOOP=$($BB losetup -f 2>/dev/null)
@@ -109,8 +134,8 @@ if ! $BB mount | grep -q "$ROOTFS "; then
     # лейблом shell_data_file (I/O error без avc в dmesg). /data здесь f2fs
     # (inlinecrypt+lz4). Лейбл apex_data_file kernel читает (host apexd делает
     # ровно так). Релейбл нашими же файлами в стейдже — [БЕЗОПАСНО].
-    $BB chcon u:object_r:apex_data_file:s0 "$STAGE/system.raw" 2>/dev/null || true
-    $BB losetup "$LOOP" "$STAGE/system.raw" || { echo "FATAL: losetup failed"; exit 1; }
+    $BB chcon u:object_r:apex_data_file:s0 "$IMAGE" 2>/dev/null || true
+    $BB losetup "$LOOP" "$IMAGE" || { echo "FATAL: losetup failed"; exit 1; }
     echo "Using LOOP: $LOOP"
     $BB mount -t ext4 -o ro "$LOOP" "$ROOTFS" || { echo "FATAL: mount rootfs failed"; exit 1; }
     # КРИТИЧНО (НАЙДЕННОЕ НА УСТРОЙСТВЕ): / и /apex хоста в propagation=shared,
@@ -186,6 +211,63 @@ if [ ! -f "$PROPS_SNAP/properties_serial" ] || [ -f "$PROPS_SNAP/.stale" ]; then
         echo "WARNING: property area snapshot failed — guest setprop will FAIL"
     fi
 fi
+GUEST_SDK=
+if [ -s "$PATCH_DIR/guest_sdk" ]; then
+    GUEST_SDK=$(cat "$PATCH_DIR/guest_sdk") || true
+    case "$GUEST_SDK" in ''|*[!0-9]*) echo "FATAL: неверный SDK гостя"; exit 1 ;; esac
+fi
+if [ -n "$GUEST_SDK" ] && [ -f "$PROPS_SNAP/properties_serial" ]; then
+    guest_build="$ROOTFS/system/build.prop"
+    guest_full_sdk=$($BB sed -n 's/^ro\.build\.version\.sdk_full=//p' "$guest_build") || true
+    case "$guest_full_sdk" in
+        "$GUEST_SDK".*) ;;
+        *) echo "FATAL: SDK гостя не совпадает с полной версией $guest_full_sdk"; exit 1 ;;
+    esac
+    host_area=$($BB stat -c '%d:%i' /dev/__properties__/properties_serial) || true
+    guest_area=$($BB stat -c '%d:%i' "$PROPS_SNAP/properties_serial") || true
+    if [ "$host_area" = "$guest_area" ] || ! $BB unshare -m /system/bin/sh -c '
+        set -eu
+        bb=$1
+        "$bb" mount --make-rprivate /dev
+        "$bb" mount --bind "$2" /dev/__properties__
+        [ "$("$bb" stat -c "%d:%i" /dev/__properties__/properties_serial)" = "$3" ]
+        rp=$4
+        set_guest_prop() {
+            if [ "$(/system/bin/getprop "$1")" != "$2" ]; then
+                "$rp" -n "$1" "$2"
+            fi
+            [ "$(/system/bin/getprop "$1")" = "$2" ]
+        }
+        while IFS="=" read -r name value; do
+            case "$name" in
+                ro.build.version.sdk|ro.build.version.sdk_full|\
+                ro.build.version.release|ro.build.version.release_or_codename|\
+                ro.build.version.release_or_preview_display|ro.build.version.codename|\
+                ro.build.version.all_codenames|ro.build.version.known_codenames|\
+                ro.build.version.preview_sdk|ro.build.version.preview_sdk_fingerprint)
+                    set_guest_prop "$name" "$value"
+                    ;;
+            esac
+        done < "$5"
+        if [ -f "$8" ]; then
+            while IFS="=" read -r name value; do
+                case "$name:$value" in
+                    ro.config.isolated_compilation_enabled:false|persist.sysui.disableBlur:true)
+                        set_guest_prop "$name" "$value"
+                        ;;
+                    *) echo "Unsupported guest boot property: $name" >&2; exit 1 ;;
+                esac
+            done < "$8"
+        fi
+        [ "$(/system/bin/getprop ro.build.version.sdk)" = "$6" ]
+        [ "$(/system/bin/getprop ro.build.version.sdk_full)" = "$7" ]
+    ' sh "$BB" "$PROPS_SNAP" "$guest_area" "${RP:-resetprop}" "$guest_build" "$GUEST_SDK" "$guest_full_sdk" \
+        "$PATCH_DIR/boot.properties"; then
+        echo "FATAL: не удалось выставить SDK $GUEST_SDK в копии свойств гостя"
+        exit 1
+    fi
+    echo "Guest property SDK: $guest_full_sdk (isolated snapshot)"
+fi
 if [ -f "$PROPS_SNAP/properties_serial" ]; then
     $BB umount -l "$ROOTFS/dev/__properties__" 2>/dev/null || true
     $BB mount --bind "$PROPS_SNAP" "$ROOTFS/dev/__properties__" \
@@ -249,9 +331,22 @@ for _rc in "$ROOTFS/vendor/etc/init/hw/init.qcom.rc" \
 done
 # apexd — host-демон: system_server контейнера парсит пути, которые видит host
 # apexd (/system/apex, /system_ext/apex). Держим одинаковые пути.
+# /system_ext в GSI — абсолютный symlink на /system/system_ext; резолвим его
+# внутри rootfs, иначе bind уходит в host.
 if [ -d /system_ext/apex ]; then
-    mkdir -p "$ROOTFS/system_ext/apex"
-    $BB mount | grep -q "$ROOTFS/system_ext/apex " || $BB mount --bind /system_ext/apex "$ROOTFS/system_ext/apex"
+    guest_system_ext="$ROOTFS/system_ext"
+    if [ -L "$guest_system_ext" ]; then
+        case "$($BB readlink "$guest_system_ext")" in
+            /system/system_ext) guest_system_ext="$ROOTFS/system/system_ext" ;;
+            *) echo "FATAL: неизвестный путь системного раздела GSI"; exit 1 ;;
+        esac
+    fi
+    guest_ext_apex="$guest_system_ext/apex"
+    if [ -d "$guest_ext_apex" ] && [ ! -L "$guest_ext_apex" ]; then
+        if ! $BB mount | grep -Fq " $guest_ext_apex "; then
+            $BB mount --bind /system_ext/apex "$guest_ext_apex" || exit 1
+        fi
+    fi
 fi
 # [БЕЗОПАСНО] rbind /mnt — host /mnt-поддеревья доступны гостю на чтение;
 # скрипты гостя сами в них не пишут, а /mnt/user накрывается tmpfs в inner.
@@ -265,45 +360,55 @@ fi
 $BB mount --make-rprivate "$ROOTFS" 2>/dev/null || true
 audit_leak "4b"
 
-echo "=== 4c. Optional GSI patches (если есть в stage) ==="
-# [БЕЗОПАСНО] bind файлов из stage внутрь rootfs — реальный /data не трогаем
-if [ -f "$STAGE/services_patched.jar" ]; then
+echo "=== 4c. Optional GSI patches ($PROFILE) ==="
+# [БЕЗОПАСНО] bind файлов из stage/profiles внутрь rootfs — host /data не трогаем
+if [ -f "$PATCH_DIR/services_patched.jar" ]; then
     $BB umount -l "$ROOTFS/system/framework/services.jar" 2>/dev/null || true
-    $BB mount --bind "$STAGE/services_patched.jar" "$ROOTFS/system/framework/services.jar" \
-        && echo "Bound services_patched.jar"
+    if $BB mount --bind "$PATCH_DIR/services_patched.jar" "$ROOTFS/system/framework/services.jar" &&
+       $BB cmp -s "$PATCH_DIR/services_patched.jar" "$ROOTFS/system/framework/services.jar"; then
+        echo "Bound services_patched.jar"
+    else
+        echo "FATAL: не удалось подключить services.jar для гостя"
+        exit 1
+    fi
 fi
-if [ -f "$STAGE/framework_patched.jar" ]; then
+if [ -f "$PATCH_DIR/framework_patched.jar" ]; then
     $BB umount -l "$ROOTFS/system/framework/framework.jar" 2>/dev/null || true
-    $BB mount --bind "$STAGE/framework_patched.jar" "$ROOTFS/system/framework/framework.jar" \
-        && echo "Bound framework_patched.jar"
+    if $BB mount --bind "$PATCH_DIR/framework_patched.jar" "$ROOTFS/system/framework/framework.jar" &&
+       $BB cmp -s "$PATCH_DIR/framework_patched.jar" "$ROOTFS/system/framework/framework.jar"; then
+        echo "Bound framework_patched.jar"
+    elif [ -s "$PATCH_DIR/guest_sdk" ]; then
+        echo "FATAL: не удалось подключить framework с гостевыми заглушками хранилища"
+        exit 1
+    fi
 fi
 # libsensorservice: host-вендорный sensors HAL объявлен как AIDL V2, а в
 # LineageOS 23 клиент V3. AIDL-union Event.tag у V2 и V3 не совпадает, и
 # convertToSensorEvent() падал на assert "bad access: a wrong tag".
-# В stage-копии все проверки tag в convertToSensorEvent заменены на NOP:
+# В копии профиля все проверки tag в convertToSensorEvent заменены на NOP:
 # payload у вариантов лежит по одинаковым смещениям, поэтому данные читаются
 # корректно. Без этого патча system_server получает SIGABRT на boot.
 for lib in libaudio_aidl_conversion_common_cpp libaudioclient_aidl_conversion libsensorservice; do
-    if [ -f "$STAGE/${lib}_patched.so" ]; then
+    if [ -f "$PATCH_DIR/${lib}_patched.so" ]; then
         TGT="$ROOTFS/system/lib64/${lib}.so"
-        [ -f "$TGT" ] && { $BB umount -l "$TGT" 2>/dev/null || true; $BB mount --bind "$STAGE/${lib}_patched.so" "$TGT" && echo "Bound ${lib}_patched.so"; }
+        [ -f "$TGT" ] && { $BB umount -l "$TGT" 2>/dev/null || true; $BB mount --bind "$PATCH_DIR/${lib}_patched.so" "$TGT" && echo "Bound ${lib}_patched.so"; }
     fi
 done
-if [ -f "$STAGE/framework-res_patched.apk" ]; then
+if [ -f "$PATCH_DIR/framework-res_patched.apk" ]; then
     $BB umount -l "$ROOTFS/system/framework/framework-res.apk" 2>/dev/null || true
-    $BB mount --bind "$STAGE/framework-res_patched.apk" "$ROOTFS/system/framework/framework-res.apk" \
+    $BB mount --bind "$PATCH_DIR/framework-res_patched.apk" "$ROOTFS/system/framework/framework-res.apk" \
         && echo "Bound framework-res_patched.apk"
 fi
 # Диагностика: patched build.prop (напр. с dalvik.vm.extra-opts=-Xverbose:class)
-if [ -f "$STAGE/build.prop_patched" ]; then
+if [ -f "$PATCH_DIR/build.prop_patched" ]; then
     $BB umount -l "$ROOTFS/system/build.prop" 2>/dev/null || true
-    $BB mount --bind "$STAGE/build.prop_patched" "$ROOTFS/system/build.prop" \
+    $BB mount --bind "$PATCH_DIR/build.prop_patched" "$ROOTFS/system/build.prop" \
         && echo "Bound build.prop_patched"
 fi
 
 echo "=== 6. /system/xbin tmpfs: busybox + su bridge ==="
 # [БЕЗОПАСНО] tmpfs внутри rootfs-поддерева; su копируется read-only
-if ! $BB mount | grep -q "$ROOTFS/system/xbin "; then
+if [ -d "$ROOTFS/system/xbin" ] && ! $BB mount | grep -q "$ROOTFS/system/xbin "; then
     $BB mount -t tmpfs tmpfs "$ROOTFS/system/xbin"
     $BB cp "$BB" "$ROOTFS/system/xbin/busybox" 2>/dev/null && chmod 755 "$ROOTFS/system/xbin/busybox"
     # [БЕЗОПАСНО] чтение host /data/adb (root-менеджер), запись в tmpfs rootfs
@@ -344,24 +449,16 @@ echo "=== 8. Direct-mounting GSI APEX payloads ==="
 # теряются, BCP обрезается (nfcservices!), NCDFE. Поэтому ИСТИНА — кэш
 # $STAGE/payload_*.img: сначала монтируем его, glob capex — только для новых.
 mount_payload_file() {
-    SRC="$1"          # путь к .capex/.apex в GSI
-    TARGET="$2"       # имя модуля, напр. com.android.art
-    # НАЙДЕННОЕ НА УСТРОЙСТВЕ: пустой TARGET → DEST=$ROOTFS/apex/ → payload
-    # монтируется ПОВЕРХ САМОГО rootfs/apex (там же появляется payload_.img).
-    [ -n "$TARGET" ] && [ "$TARGET" != "." ] || return 0
+    local SRC="$1" TARGET="$2" IMG="$3" DEST LOOP vdir minor
+    case "$TARGET" in
+        ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 0 ;;
+    esac
     DEST="$ROOTFS/apex/$TARGET"
-    IMG="$STAGE/payload_$(echo "$TARGET" | tr '.' '_').img"
     if [ ! -f "$IMG" ]; then
-        case "$SRC" in
-            *.capex)
-                $BB unzip -p "$SRC" original_apex > "$STAGE/temp_payload.apex" 2>/dev/null
-                $BB unzip -p "$STAGE/temp_payload.apex" apex_payload.img > "$IMG" 2>/dev/null
-                rm -f "$STAGE/temp_payload.apex"
-                ;;
-            *)
-                $BB unzip -p "$SRC" apex_payload.img > "$IMG" 2>/dev/null
-                ;;
-        esac
+        extract_apex_payload "$SRC" "$IMG" || {
+            echo "Не удалось извлечь APEX: $SRC"
+            return 0
+        }
     fi
     [ -s "$IMG" ] || { rm -f "$IMG"; return 0; }
     if $BB mount | grep "$DEST " | grep -q "/dev/block/loop"; then
@@ -374,7 +471,7 @@ mount_payload_file() {
     $BB umount -l "$DEST" 2>/dev/null || true
     # Переиспользуем loop, уже привязанный к этому IMG (иначе loops утекают
     # при каждом прогоне — секция 7 umount'ит маунты, но не detach'ит loop).
-    LOOP=$($BB losetup -a 2>/dev/null | grep -F "$IMG" | cut -d: -f1 | head -n 1)
+    LOOP=$(stage_loops "$IMG" | head -n 1)
     if [ -z "$LOOP" ]; then
         LOOP=$($BB losetup -f 2>/dev/null)
         [ -n "$LOOP" ] || { echo "FATAL: нет свободного loop-устройства"; return 0; }
@@ -401,20 +498,23 @@ for IMG in "$STAGE"/payload_*.img; do
     [ -f "$IMG" ] || continue
     b=$(basename "$IMG" .img)
     case "$b" in
-        payload_*) ;;
-        *) continue ;;
+        payload_apex-*) TARGET="${b#payload_apex-}" ;;
+        *) TARGET=$(echo "${b#payload_}" | tr '_' '.') ;;
     esac
-    TARGET=$(echo "$b" | sed 's/^payload_//' | tr '_' '.')
-    [ -n "$TARGET" ] || { echo "skip stray $IMG (пустой TARGET)"; rm -f "$IMG"; continue; }
-    mount_payload_file "" "$TARGET"
+    [ -n "$TARGET" ] || continue
+    mount_payload_file "" "$TARGET" "$IMG"
 done
-# [2/2] Новые apex'ы из GSI (работает только ДО бинда секции 9; при тени
-# корректные IMG уже в кэше, так что потерь нет)
+# [2/2] Новые APEX берём из GSI, а имя точки монтирования из манифеста.
 for f in "$ROOTFS"/system/apex/*.capex "$ROOTFS"/system/apex/*.apex; do
     [ -f "$f" ] || continue
-    b=$(basename "$f")
-    base="${b%.*}"
-    mount_payload_file "$f" "$base"
+    TARGET=$(apex_module_name "$f") || {
+        echo "Не удалось прочитать имя модуля APEX: $f"
+        continue
+    }
+    IMG="$STAGE/payload_apex-$TARGET.img"
+    legacy="$STAGE/payload_$(echo "$TARGET" | tr '.' '_').img"
+    if [ ! -f "$IMG" ] && [ -f "$legacy" ]; then IMG="$legacy"; fi
+    mount_payload_file "$f" "$TARGET" "$IMG"
 done
 $BB mount --make-rprivate "$ROOTFS" 2>/dev/null || true
 audit_leak "8"
@@ -487,6 +587,17 @@ done
 $BB mount --make-rprivate "$ROOTFS" 2>/dev/null || true
 audit_leak "9b"
 
+if [ "$PROFILE" = "evox" ]; then
+    telecom_ready=0
+    for apk in "$ROOTFS"/apex/com.android.telephonycore/priv-app/TelecomServiceResources@*/TelecomServiceResources.apk; do
+        [ -s "$apk" ] && telecom_ready=1
+    done
+    if [ "$telecom_ready" != 1 ]; then
+        echo "FATAL: не найдены ресурсы Telecom в APEX EvoX"
+        exit 1
+    fi
+fi
+
 # --- 5.1 Подготовка sparse-образа ----------------------------------------
 # [БЕЗОПАСНО] образ и его метаданные лежат в $STAGE; host /data не трогаем.
 $BB umount -l "$ROOTFS/data" 2>/dev/null || true
@@ -495,59 +606,86 @@ for l in $($BB losetup -a 2>/dev/null | grep -F "$USERDATA" | cut -d: -f1); do
 done
 
 NEED_MKFS=0
+GROW=0
 if [ ! -f "$USERDATA" ]; then
     echo "Создаю sparse-образ $USERDATA ($USERDATA_BYTES байт)"
     if ! $BB truncate -s "$USERDATA_BYTES" "$USERDATA" 2>/dev/null; then
         truncate -s "$USERDATA_BYTES" "$USERDATA" \
-            || { echo "FATAL: truncate userdata.img"; exit 1; }
+            || { echo "FATAL: truncate userdata"; exit 1; }
     fi
     $BB chcon u:object_r:apex_data_file:s0 "$USERDATA" 2>/dev/null || true
     NEED_MKFS=1
 else
     CUR_SIZE=$(stat -c%s "$USERDATA" 2>/dev/null)
-    if [ "$CUR_SIZE" != "$USERDATA_BYTES" ]; then
-        echo "FATAL: userdata.img размер ${CUR_SIZE:-?}, ожидается $USERDATA_BYTES"
-        exit 1
+    if [ "$CUR_SIZE" -lt "$USERDATA_BYTES" ]; then
+        echo "Расширяю гостевой /data: $CUR_SIZE -> $USERDATA_BYTES байт"
+        GROW=1
+    elif [ "$CUR_SIZE" -gt "$USERDATA_BYTES" ]; then
+        # Уменьшать ext4 рискованно: оставляем текущий размер.
+        echo "WARN: текущий userdata больше выбранного ($CUR_SIZE > $USERDATA_BYTES) — оставляю как есть"
+        USERDATA_BYTES="$CUR_SIZE"
     fi
     MAGIC=$($BB dd if="$USERDATA" bs=1 skip=1080 count=2 2>/dev/null \
         | $BB od -An -tx1 2>/dev/null | tr -d ' \n')
     [ -n "$MAGIC" ] || MAGIC=$(dd if="$USERDATA" bs=1 skip=1080 count=2 2>/dev/null \
         | od -An -tx1 2>/dev/null | tr -d ' \n')
     if [ "$MAGIC" != "53ef" ]; then
-        echo "userdata.img без ext4-суперблока — форматирую заново"
+        echo "userdata без ext4-суперблока — форматирую заново"
         NEED_MKFS=1
+        GROW=0
     fi
 fi
 
-# --- 5.2 fsck после жёсткого выключения -----------------------------------
-if [ -f "$STAGE/userdata_dirty" ] && [ "$NEED_MKFS" = "0" ]; then
-    echo "Найден userdata_dirty -> e2fsck -p"
+# --- 5.2 fsck после жёсткого выключения / перед расширением ---------------
+if { [ -f "$DIRTY" ] || [ "$GROW" = "1" ]; } && [ "$NEED_MKFS" = "0" ]; then
+    echo "Найден userdata_dirty/рост -> e2fsck"
     $BB mount --bind "$STAGE" "$ROOTFS/data" \
         || { echo "FATAL: bind stage для e2fsck"; exit 1; }
-    /system/bin/chroot "$ROOTFS" /system/bin/e2fsck -p /data/userdata.img
+    if [ "$GROW" = "1" ]; then
+        /system/bin/chroot "$ROOTFS" /system/bin/e2fsck -f -p "/data/$UNAME.img"
+    else
+        /system/bin/chroot "$ROOTFS" /system/bin/e2fsck -p "/data/$UNAME.img"
+    fi
     FSCK_RC=$?
     $BB umount -l "$ROOTFS/data" 2>/dev/null || true
     if [ "$FSCK_RC" -gt 2 ]; then
-        echo "FATAL: e2fsck не смог исправить userdata.img (code $FSCK_RC)"
+        echo "FATAL: e2fsck не смог исправить userdata (code $FSCK_RC)"
         exit 1
     fi
     echo "e2fsck: OK (code $FSCK_RC)"
 fi
 
+if [ "$GROW" = "1" ] && [ "$NEED_MKFS" = "0" ]; then
+    echo "truncate + resize2fs -> $USERDATA_BYTES байт"
+    if ! $BB truncate -s "$USERDATA_BYTES" "$USERDATA" 2>/dev/null; then
+        truncate -s "$USERDATA_BYTES" "$USERDATA" || { echo "FATAL: truncate grow"; exit 1; }
+    fi
+    $BB mount --bind "$STAGE" "$ROOTFS/data" \
+        || { echo "FATAL: bind stage для resize2fs"; exit 1; }
+    /system/bin/chroot "$ROOTFS" /system/bin/resize2fs "/data/$UNAME.img"
+    RSZ_RC=$?
+    $BB umount -l "$ROOTFS/data" 2>/dev/null || true
+    if [ "$RSZ_RC" -ne 0 ]; then
+        echo "FATAL: resize2fs failed (code $RSZ_RC)"
+        exit 1
+    fi
+    rm -f "$DIRTY"
+fi
+
 # --- 5.3 mke2fs через chroot (нужен /apex, поэтому после разделов 7-9) -----
 if [ "$NEED_MKFS" = "1" ]; then
-    echo "Форматирую userdata.img в ext4 (без journal)"
+    echo "Форматирую userdata в ext4 (без journal)"
     $BB mount --bind "$STAGE" "$ROOTFS/data" \
         || { echo "FATAL: bind stage для mke2fs"; exit 1; }
     /system/bin/chroot "$ROOTFS" /system/bin/mke2fs -t ext4 -F -m 0 \
-        -O ^has_journal -E lazy_itable_init=1 /data/userdata.img
+        -O ^has_journal -E lazy_itable_init=1 "/data/$UNAME.img"
     MKFS_RC=$?
     $BB umount -l "$ROOTFS/data" 2>/dev/null || true
     if [ "$MKFS_RC" -ne 0 ]; then
         echo "FATAL: mke2fs failed (code $MKFS_RC)"
         exit 1
     fi
-    rm -f "$STAGE/userdata_dirty"
+    rm -f "$DIRTY"
 fi
 
 # --- 5.4 loop-mount образа ------------------------------------------------
@@ -568,10 +706,10 @@ mkdir -p "$ROOTFS/data"
 $BB mount -t ext4 -o rw,noatime "$LOOP" "$ROOTFS/data" \
     || { echo "FATAL: mount userdata.img -> $ROOTFS/data"; exit 1; }
 echo "Guest /data: $LOOP -> $ROOTFS/data (sparse ext4, $USERDATA_BYTES байт)"
-: > "$STAGE/userdata_dirty"
+: > "$DIRTY"
 
-echo "=== 5. Guest /data: sparse ext4 userdata.img ==="
-# [БЕЗОПАСНО] Гостевой /data = loop-ext4 поверх $STAGE/userdata.img.
+echo "=== 5. Guest /data: sparse ext4 $UNAME.img ==="
+# [БЕЗОПАСНО] Гостевой /data = loop-ext4 поверх $USERDATA.
 mkdir -p "$ROOTFS/data/apex" "$ROOTFS/data/dalvik-cache/arm64" "$ROOTFS/data/media" \
          "$ROOTFS/data/local/tmp"
 
@@ -581,9 +719,24 @@ if [ -f /data/misc/adb/adb_keys ]; then
     cp -f /data/misc/adb/adb_keys "$ROOTFS/data/misc/adb/adb_keys" 2>/dev/null \
         && echo "Copied host adb_keys into guest /data (read-only source)"
 fi
-if [ -f "$STAGE/zygote_exec" ]; then
-    cp -f "$STAGE/zygote_exec" "$ROOTFS/data/zygote_exec"
+if [ -f "$PATCH_DIR/zygote_exec" ]; then
+    cp -f "$PATCH_DIR/zygote_exec" "$ROOTFS/data/zygote_exec"
     chmod 755 "$ROOTFS/data/zygote_exec"
+fi
+if [ -s "$PATCH_DIR/guest_sdk" ]; then
+    helper_dir="$ROOTFS/data/origing-si"
+    [ ! -L "$helper_dir" ] || exit 1
+    mkdir -p "$helper_dir" || exit 1
+    chown 0:0 "$helper_dir" && chmod 700 "$helper_dir" || exit 1
+    rm -f "$helper_dir/busybox" "$helper_dir/guest_classpath.sh" "$helper_dir/guest_sdk" \
+        "$helper_dir/classpath.exports" || exit 1
+    cp "$BB" "$helper_dir/busybox" &&
+        cp "$STAGE/guest_classpath.sh" "$helper_dir/guest_classpath.sh" &&
+        cp "$PATCH_DIR/guest_sdk" "$helper_dir/guest_sdk" &&
+        chmod 755 "$helper_dir/busybox" || exit 1
+    if [ -f "$PATCH_DIR/classpath.exports" ]; then
+        cp "$PATCH_DIR/classpath.exports" "$helper_dir/classpath.exports" || exit 1
+    fi
 fi
 # drop_uid: keystore2 должен работать от uid keystore (1017), как его
 # запускает init на обычной системе. В контейнере init нет — сбрасываем
@@ -985,7 +1138,10 @@ fi
 echo "=== 9c. Verify zygote_exec classpaths against this GSI ==="
 # zygote_exec (статический ELF) несёт захардкоженные BOOTCLASSPATH /
 # SYSTEMSERVERCLASSPATH от сборки WeWaffles. Сверяем каждый jar с этим GSI.
-BINSTR=$($BB strings "$STAGE/zygote_exec" 2>/dev/null)
+if [ -s "$PATCH_DIR/guest_sdk" ]; then
+    echo "  guest_sdk=$GUEST_SDK: classpath собирается guest_classpath.sh, пропускаю статическую проверку"
+else
+BINSTR=$($BB strings "$PATCH_DIR/zygote_exec" 2>/dev/null)
 if [ -n "$BINSTR" ]; then
     check_list() {
         list="$1"; label="$2"
@@ -1007,6 +1163,7 @@ if [ -n "$BINSTR" ]; then
     [ -n "$SSC" ] && check_list "$SSC" "SYSTEMSERVERCLASSPATH"
 else
     echo "WARN: strings недоступен — пропускаю проверку classpath"
+fi
 fi
 
 echo "=== 9d. IDMAP для gestural navbar ==="

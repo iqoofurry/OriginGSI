@@ -24,12 +24,27 @@ command -v zip >/dev/null || { echo "нет zip"; exit 1; }
 
 # ---------------------------------------------------------------- pins
 GSI_VERSION="20260524"
-GSI_URL="https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z?use_mirror=autoselect"
-ARCHIVE_SHA="4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da"
-ARCHIVE_SIZE="922022276"
-IMAGE_NAME="LineageOS-23.2-20260524-VANILLA-EXT4-GSI.img"
-IMAGE_SHA="7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff"
-IMAGE_SIZE="2733260800"
+# LineageOS Vanilla
+LV_URL="https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z?use_mirror=autoselect"
+LV_ASHA="4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da"
+LV_ASIZE="922022276"
+LV_INAME="LineageOS-23.2-20260524-VANILLA-EXT4-GSI.img"
+LV_ISHA="7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff"
+LV_ISIZE="2733260800"
+# LineageOS GApps
+LG_URL="https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-GAPPS-EXT4-GSI.7z?use_mirror=autoselect"
+LG_ASHA="22b3c069445cc3d54819361a1636f7b27ff455dc547f300b868cecddb1b2e22d"
+LG_ASIZE="1167859370"
+LG_INAME="LineageOS-23.2-20260524-GAPPS-EXT4-GSI.img"
+LG_ISHA="321ff2fc3a498109bec94a38b515f3c709cc1534320c897cddb587f6aa4303d4"
+LG_ISIZE="3446353920"
+# Evolution X 12.4 (Android 17, arm64 GSI, Doze-off/EvoX_treble)
+EV_URL="https://github.com/Doze-off/EvoX_treble/releases/download/2026-12-01/Evox-12.4-GSI_treble_arm64-ab-VANILLA-Official-20261201.img.xz"
+EV_ASHA="897cd88fcf1aed1d91f0c0210ffc883e429076fa876637a9ad9aaf4ccea9705e"
+EV_ASIZE="1030358452"
+EV_INAME="Evox-12.4-GSI_treble_arm64-ab-VANILLA-Official-20261201.img"
+EV_ISHA="e5a0b0c167e3bcbfda2b184a837ac5549145e24661cc87d36a487dee3fcc7993"
+EV_ISIZE="3352383488"
 
 # ---------------------------------------------------------------- payload
 echo "=== payload.list / gsi.json ==="
@@ -45,12 +60,56 @@ done < payload.map
 cat > assets/gsi.json <<EOF
 {
   "version": "$GSI_VERSION",
-  "url": "$GSI_URL",
-  "archive_sha256": "$ARCHIVE_SHA",
-  "archive_size": $ARCHIVE_SIZE,
-  "image_name": "$IMAGE_NAME",
-  "image_sha256": "$IMAGE_SHA",
-  "image_size": $IMAGE_SIZE
+  "systems": [
+    {
+      "id": "lineage-vanilla",
+      "name": "LineageOS 23.2",
+      "variant": "Vanilla",
+      "badge": "Android 16 • ARM64",
+      "chip1": "EXT4",
+      "chip2": "SourceForge",
+      "accent": "#167C80",
+      "experimental": false,
+      "url": "$LV_URL",
+      "archive_sha256": "$LV_ASHA",
+      "archive_size": $LV_ASIZE,
+      "image_name": "$LV_INAME",
+      "image_sha256": "$LV_ISHA",
+      "image_size": $LV_ISIZE
+    },
+    {
+      "id": "lineage-gapps",
+      "name": "LineageOS 23.2",
+      "variant": "GApps",
+      "badge": "Android 16 • ARM64",
+      "chip1": "EXT4",
+      "chip2": "SourceForge",
+      "accent": "#2563EB",
+      "experimental": false,
+      "url": "$LG_URL",
+      "archive_sha256": "$LG_ASHA",
+      "archive_size": $LG_ASIZE,
+      "image_name": "$LG_INAME",
+      "image_sha256": "$LG_ISHA",
+      "image_size": $LG_ISIZE
+    },
+    {
+      "id": "evox",
+      "name": "Evolution X",
+      "variant": "12.4",
+      "badge": "Android 17 • ARM64",
+      "chip1": "EXT4",
+      "chip2": "GitHub",
+      "accent": "#7C3AED",
+      "experimental": true,
+      "url": "$EV_URL",
+      "archive_sha256": "$EV_ASHA",
+      "archive_size": $EV_ASIZE,
+      "image_name": "$EV_INAME",
+      "image_sha256": "$EV_ISHA",
+      "image_size": $EV_ISIZE
+    }
+  ]
 }
 EOF
 
@@ -72,8 +131,8 @@ echo "=== aapt2 link ==="
     --java build/gen \
     --min-sdk-version 26 \
     --target-sdk-version 34 \
-    --version-code 34 \
-    --version-name 1.7.8 \
+    --version-code 35 \
+    --version-name 1.9.0 \
     build/res.zip
 
 echo "=== javac ==="

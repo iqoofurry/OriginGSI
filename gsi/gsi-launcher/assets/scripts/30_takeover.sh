@@ -13,6 +13,21 @@
 # =====================================================================
 STAGE="/data/local/tmp/z9_stage"
 ROOTFS="$STAGE/rootfs"
+ACTIVE=$(cat "$STAGE/active_system" 2>/dev/null | tr -d ' \r\n')
+case "$ACTIVE" in
+    lineage-vanilla|lineage-gapps|evox) ;;
+    *) ACTIVE=lineage-vanilla ;;
+esac
+case "$ACTIVE" in
+    evox) PROFILE=evox ;;
+    *)    PROFILE=lineage ;;
+esac
+PATCH_DIR="$STAGE/profiles/$PROFILE"
+[ -d "$PATCH_DIR" ] || PATCH_DIR="$STAGE"
+IMAGE="$STAGE/images/$ACTIVE/system.raw"
+ZYGOTE_EXEC="$PATCH_DIR/zygote_exec"
+[ -f "$ZYGOTE_EXEC" ] || ZYGOTE_EXEC="$STAGE/zygote_exec"
+export ACTIVE PROFILE PATCH_DIR IMAGE ZYGOTE_EXEC
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
 RP=$(which resetprop 2>/dev/null)
@@ -244,12 +259,12 @@ set_prop audio.offload.video false
 
 # --- Verify stage -------------------------------------------------------------
 echo "=== Verifying staging environment ==="
-if [ ! -f "$STAGE/system.raw" ]; then
-    echo "ERROR: $STAGE/system.raw not found! Залейте через 00_push.sh"
+if [ ! -f "$IMAGE" ]; then
+    echo "ERROR: $IMAGE not found! Скачайте образ в приложении"
     exit 1
 fi
-if [ ! -f "$STAGE/zygote_exec" ]; then
-    echo "ERROR: $STAGE/zygote_exec not found!"
+if [ ! -f "$ZYGOTE_EXEC" ]; then
+    echo "ERROR: $ZYGOTE_EXEC not found!"
     exit 1
 fi
 [ -f /system/bin/setsid ] || true
@@ -284,6 +299,23 @@ PREP_RET=$?
 if [ $PREP_RET -ne 0 ]; then
     echo "ERROR: 20_prepare.sh failed (code $PREP_RET)!"
     exit 1
+fi
+
+if [ -s "$PATCH_DIR/guest_sdk" ]; then
+    guest_sdk=$(cat "$PATCH_DIR/guest_sdk")
+    full_sdk=$($BB sed -n 's/^ro\.build\.version\.sdk_full=//p' "$ROOTFS/system/build.prop")
+    if [ "$(/system/bin/chroot "$ROOTFS" /system/bin/getprop ro.build.version.sdk)" != "$guest_sdk" ] ||
+       [ "$(/system/bin/chroot "$ROOTFS" /system/bin/getprop ro.build.version.sdk_full)" != "$full_sdk" ]; then
+        echo "ERROR: guest SDK property is not $guest_sdk"
+        exit 1
+    fi
+    if [ -f "$PATCH_DIR/classpath.exports" ]; then
+        /system/bin/chroot "$ROOTFS" /system/bin/sh /data/origing-si/guest_classpath.sh \
+            --validate /data/origing-si/classpath.exports / || {
+            echo "ERROR: guest classpath preflight failed"
+            exit 1
+        }
+    fi
 fi
 
 # --- TEST LINK MODE -----------------------------------------------------------
@@ -669,7 +701,7 @@ $SETSID $BB sh -c "sleep 20; sh '$STAGE/data/diag.sh' > '$STAGE/data/diag_20s.lo
 echo "=== [3/3] Launching container inner ==="
 cp -f "$STAGE/40_inner.sh" "$STAGE/data/master_inner.sh"
 chmod 755 "$STAGE/data/master_inner.sh"
-cp -f "$STAGE/zygote_exec" "$ROOTFS/data/zygote_exec"
+cp -f "$ZYGOTE_EXEC" "$ROOTFS/data/zygote_exec"
 chmod 755 "$ROOTFS/data/zygote_exec"
 
 # ВАЖНО: НЕ ставить setsid перед unshare! Внутри контейнера процесс станет
@@ -679,7 +711,19 @@ chmod 755 "$ROOTFS/data/zygote_exec"
 # "Untracked pid ... exited with status 0" сразу после ART init.
 # Защита от обрыва ADB обеспечивается тем, что сам 30_takeover.sh запускается
 # через setsid (см. команду запуска) — дети не лидеры сессии.
-$BB unshare -m $BB sh "$STAGE/data/master_inner.sh" </dev/null >"$STAGE/data/takeover.log" 2>&1 &
+if [ -s "$PATCH_DIR/guest_sdk" ]; then
+    (
+        "$BB" unshare -m "$BB" sh "$STAGE/data/master_inner.sh"
+        result=$?
+        if [ ! -f "$STAGE/data/session_end" ]; then
+            echo "Guest Zygote exited (status $result)"
+            echo "guest zygote exited ($result)" > "$STAGE/data/session_reason"
+            sh "$STAGE/50_return.sh"
+        fi
+    ) </dev/null >"$STAGE/data/takeover.log" 2>&1 &
+else
+    $BB unshare -m $BB sh "$STAGE/data/master_inner.sh" </dev/null >"$STAGE/data/takeover.log" 2>&1 &
+fi
 TAKEOVER_PID=$!
 echo "Takeover daemon PID: $TAKEOVER_PID"
 

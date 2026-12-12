@@ -1,9 +1,53 @@
 {
   "version": "20260524",
-  "url": "https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z?use_mirror=autoselect",
-  "archive_sha256": "4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da",
-  "archive_size": 922022276,
-  "image_name": "LineageOS-23.2-20260524-VANILLA-EXT4-GSI.img",
-  "image_sha256": "7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff",
-  "image_size": 2733260800
+  "systems": [
+    {
+      "id": "lineage-vanilla",
+      "name": "LineageOS 23.2",
+      "variant": "Vanilla",
+      "badge": "Android 16 • ARM64",
+      "chip1": "EXT4",
+      "chip2": "SourceForge",
+      "accent": "#167C80",
+      "experimental": false,
+      "url": "https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z?use_mirror=autoselect",
+      "archive_sha256": "4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da",
+      "archive_size": 922022276,
+      "image_name": "LineageOS-23.2-20260524-VANILLA-EXT4-GSI.img",
+      "image_sha256": "7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff",
+      "image_size": 2733260800
+    },
+    {
+      "id": "lineage-gapps",
+      "name": "LineageOS 23.2",
+      "variant": "GApps",
+      "badge": "Android 16 • ARM64",
+      "chip1": "EXT4",
+      "chip2": "SourceForge",
+      "accent": "#2563EB",
+      "experimental": false,
+      "url": "https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-GAPPS-EXT4-GSI.7z?use_mirror=autoselect",
+      "archive_sha256": "22b3c069445cc3d54819361a1636f7b27ff455dc547f300b868cecddb1b2e22d",
+      "archive_size": 1167859370,
+      "image_name": "LineageOS-23.2-20260524-GAPPS-EXT4-GSI.img",
+      "image_sha256": "321ff2fc3a498109bec94a38b515f3c709cc1534320c897cddb587f6aa4303d4",
+      "image_size": 3446353920
+    },
+    {
+      "id": "evox",
+      "name": "Evolution X",
+      "variant": "12.4",
+      "badge": "Android 17 • ARM64",
+      "chip1": "EXT4",
+      "chip2": "GitHub",
+      "accent": "#7C3AED",
+      "experimental": true,
+      "url": "https://github.com/Doze-off/EvoX_treble/releases/download/2026-12-01/Evox-12.4-GSI_treble_arm64-ab-VANILLA-Official-20261201.img.xz",
+      "archive_sha256": "897cd88fcf1aed1d91f0c0210ffc883e429076fa876637a9ad9aaf4ccea9705e",
+      "archive_size": 1030358452,
+      "image_name": "Evox-12.4-GSI_treble_arm64-ab-VANILLA-Official-20261201.img",
+      "image_sha256": "e5a0b0c167e3bcbfda2b184a837ac5549145e24661cc87d36a487dee3fcc7993",
+      "image_size": 3352383488
+    }
+  ]
 }

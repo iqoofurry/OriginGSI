@@ -24,6 +24,7 @@ public final class Pipeline {
 
     public static volatile boolean running = false;
     public static volatile boolean success = false;
+    public static volatile String systemId = "";
     public static volatile String step = "";
     public static volatile String status = "";
     public static volatile String error = "";
@@ -95,11 +96,12 @@ public final class Pipeline {
         if (!ok) throw new Exception(msg);
     }
 
-    /** Полный цикл подготовки. Вызывается из PipelineService в фоновом потоке. */
-    public static void runPrepare(Context context) {
+    /** Полный цикл подготовки выбранной системы. Вызывается из PipelineService. */
+    public static void runPrepare(Context context, String requestedSystem) {
         running = true;
         success = false;
         error = "";
+        systemId = requestedSystem == null ? "" : requestedSystem;
         CANCEL.set(false);
         resetLog();
         changed();
@@ -109,7 +111,13 @@ public final class Pipeline {
             require(RootShell.isRoot(), "root недоступен (нужен su)");
 
             GsiInfo info = GsiInfo.load(context);
-            logLine("GSI " + info.version + ", образ " + info.imageName);
+            GsiInfo.SystemInfo sys = info.find(systemId);
+            require(sys != null, "неизвестная система: " + systemId);
+            logLine("Система " + sys.title() + ", образ " + sys.imageName);
+            final String sysId = sys.id;
+            final String imageDir = STAGE + "/images/" + sysId;
+            final String imagePath = imageDir + "/system.raw";
+            final String markerPath = imageDir + "/.image_verified";
 
             setStep("Распаковка payload из APK");
             AssetInstaller.extractAll(context, new AssetInstaller.ProgressSink() {
@@ -135,27 +143,29 @@ public final class Pipeline {
 
             setStep("Проверка образа");
             long imgSize = Long.parseLong(firstLine(RootShell.run(
-                    "stat -c%s " + STAGE + "/system.raw", 15).out, "0"));
+                    "stat -c%s " + q(imagePath), 15).out, "0"));
             String marker = firstLine(RootShell.run(
-                    "cat " + STAGE + "/.image_verified", 15).out, "");
+                    "cat " + q(markerPath), 15).out, "");
 
-            boolean imageOk = info.imageSize > 0
-                    && imgSize == info.imageSize
-                    && info.imageSha256.equalsIgnoreCase(marker);
+            boolean imageOk = sys.imageSize > 0
+                    && imgSize == sys.imageSize
+                    && sys.imageSha256.equalsIgnoreCase(marker);
 
             if (!imageOk) {
-                File archive = new File(context.getCacheDir(), "gsi.7z");
+                // Архивы кэшируются по системе: переключение не сносит уже
+                // скачанный образ другой системы.
+                File archive = new File(context.getCacheDir(), "gsi-" + sysId + ".7z");
 
                 boolean archiveOk = archive.isFile()
-                        && archive.length() == info.archiveSize
-                        && info.archiveSha256.equalsIgnoreCase(HashUtil.sha256(archive));
+                        && archive.length() == sys.archiveSize
+                        && sys.archiveSha256.equalsIgnoreCase(HashUtil.sha256(archive));
 
                 if (!archiveOk) {
-                    checkSpace(info);
-                    setStep("Загрузка GSI с SourceForge");
+                    checkSpace(sys);
+                    setStep("Загрузка " + sys.title());
                     if (archive.isFile()) archive.delete();
-                    boolean ok = GsiDownloader.download(info.url, archive,
-                            info.archiveSha256, info.archiveSize,
+                    boolean ok = GsiDownloader.download(sys.url, archive,
+                            sys.archiveSha256, sys.archiveSize,
                             new GsiDownloader.Listener() {
                                 @Override
                                 public void onDownloadProgress(long d, long t, long bps) {
@@ -193,10 +203,11 @@ public final class Pipeline {
                 RootShell.Result ex = RootShell.run(
                         "sh " + q(extractScript) + " "
                                 + q(archive.getAbsolutePath()) + " "
-                                + q(info.archiveSha256) + " "
-                                + q(info.imageSha256) + " "
-                                + q(String.valueOf(info.imageSize)) + " "
-                                + q(info.imageName),
+                                + q(sys.archiveSha256) + " "
+                                + q(sys.imageSha256) + " "
+                                + q(String.valueOf(sys.imageSize)) + " "
+                                + q(sys.imageName) + " "
+                                + q(imageDir),
                         3600);
                 logLine(ex.all());
                 require(ex.code == 0 && ex.all().contains("EXTRACT_OK"),
@@ -238,7 +249,7 @@ public final class Pipeline {
         }
     }
 
-    private static void checkSpace(GsiInfo info) throws Exception {
+    private static void checkSpace(GsiInfo.SystemInfo sys) throws Exception {
         RootShell.Result df = RootShell.run("df -k /data/local/tmp", 20);
         long freeKb = 0;
         for (String line : df.out.split("\n")) {
@@ -247,7 +258,7 @@ public final class Pipeline {
                 freeKb = Long.parseLong(p[3]);
             }
         }
-        long needKb = (info.archiveSize + info.imageSize) / 1024L + 300L * 1024L;
+        long needKb = (sys.archiveSize + sys.imageSize) / 1024L + 300L * 1024L;
         logLine("Свободно " + (freeKb / 1024) + " МБ, нужно ~" + (needKb / 1024) + " МБ");
         require(freeKb == 0 || freeKb >= needKb,
                 "недостаточно места: " + (freeKb / 1024) + " МБ");

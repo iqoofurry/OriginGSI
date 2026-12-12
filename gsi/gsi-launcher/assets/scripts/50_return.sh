@@ -16,7 +16,9 @@
 # =====================================================================
 STAGE="/data/local/tmp/z9_stage"
 ROOTFS="$STAGE/rootfs"
-USERDATA="$STAGE/userdata.img"
+USERDATA_NAME=$(cat "$STAGE/data/session_userdata" 2>/dev/null | tr -d ' \r\n')
+case "$USERDATA_NAME" in userdata-lineage|userdata-evox) ;; *) USERDATA_NAME=userdata-lineage ;; esac
+USERDATA="$STAGE/$USERDATA_NAME.img"
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
 RP=$(which resetprop 2>/dev/null)
@@ -293,7 +295,7 @@ while [ "$i" -lt 12 ]; do
 done
 if ! $BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null \
         && ! $BB losetup -a 2>/dev/null | grep -q -F "$USERDATA"; then
-    rm -f "$STAGE/userdata_dirty" 2>/dev/null || true
+    rm -f "$STAGE/${USERDATA_NAME}_dirty" 2>/dev/null || true
 else
     echo "guest /data не отцеплен — dirty-флаг оставлен для e2fsck"
 fi
