@@ -795,8 +795,11 @@ public class MainActivity extends Activity {
                 appendLog(c, sel.out.trim());
 
                 String cmd = "cd " + Pipeline.STAGE
-                        + " && AUTO_RETURN_SEC=0"
-                        + " setsid sh start_bg.sh </dev/null >/dev/null 2>&1 &";
+                        + " && echo \"$(date) launch uid=$(id -u)\" >> data/launch.log"
+                        + " && : > data/run.log"
+                        + " && (AUTO_RETURN_SEC=0 setsid sh start_bg.sh"
+                        + " </dev/null >/dev/null 2>&1 &)"
+                        + " && sleep 1";
                 RootShell.Result r = RootShell.run(cmd, 25);
                 final String info = r.code == 0
                         ? "Сессия запускается. Экран скоро переключится."

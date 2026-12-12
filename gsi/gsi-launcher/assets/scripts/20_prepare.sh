@@ -38,7 +38,17 @@ USERDATA="$STAGE/$UNAME.img"
 DIRTY="$STAGE/${UNAME}_dirty"
 GUI_GB=$(cat "$STAGE/userdata_size_gb" 2>/dev/null | tr -d ' \r')
 case "$GUI_GB" in 16|24|32) ;; *) GUI_GB=16 ;; esac
-USERDATA_BYTES="${USERDATA_BYTES:-$((GUI_GB * 1024 * 1024 * 1024))}"   # 16/24/32 GiB
+# ВАЖНО: /system/bin/sh (mksh) считает арифметику в 32 битах, поэтому
+# $((16 * 1024 * 1024 * 1024)) переполняется в 0. Размеры берём таблицей.
+case "$GUI_GB" in
+    16) DEF_BYTES=17179869184 ;;
+    24) DEF_BYTES=25769803776 ;;
+    32) DEF_BYTES=34359738368 ;;
+esac
+USERDATA_BYTES="${USERDATA_BYTES:-$DEF_BYTES}"   # 16/24/32 GiB
+case "$USERDATA_BYTES" in
+    ''|0|*[!0-9]*) echo "FATAL: неверный размер userdata: '$USERDATA_BYTES'"; exit 1 ;;
+esac
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
 [ -x "$BB" ] || { echo "FATAL: busybox не найден"; exit 1; }
@@ -607,7 +617,9 @@ done
 
 NEED_MKFS=0
 GROW=0
-if [ ! -f "$USERDATA" ]; then
+# Пустой файл (0 байт) — это след неудачного truncate: форматировать нечего,
+# поэтому создаём его заново так же, как отсутствующий.
+if [ ! -f "$USERDATA" ] || [ ! -s "$USERDATA" ]; then
     echo "Создаю sparse-образ $USERDATA ($USERDATA_BYTES байт)"
     if ! $BB truncate -s "$USERDATA_BYTES" "$USERDATA" 2>/dev/null; then
         truncate -s "$USERDATA_BYTES" "$USERDATA" \

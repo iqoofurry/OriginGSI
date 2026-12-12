@@ -30,6 +30,15 @@ BB=$(which busybox 2>/dev/null || true)
 [ -x "$BB" ] || BB=/system/xbin/busybox
 if [ -s /data/origing-si/guest_sdk ]; then BB=/data/origing-si/busybox; fi
 
+# Без смонтированного /proc симлинки applet'ов (/system/xbin/mkdir и т.п.)
+# не находят /proc/self/exe и валятся "unable to stat ... or mkdir".
+# Тогда повторяем mount и, если не вышло, падаем с понятной ошибкой.
+if [ ! -e /proc/self/exe ]; then
+    $BB umount -l /proc 2>/dev/null || true
+    $BB mount -t proc proc /proc 2>/dev/null || true
+    [ -e /proc/self/exe ] || { echo "[Pivoted Root] FATAL: /proc не смонтирован"; exit 1; }
+fi
+
 if [ -s /data/origing-si/guest_sdk ]; then
     # Гостевой launcher (SDK 37) должен создать СВОИ zygote-сокеты. Держим
     # их в приватном tmpfs, иначе bind уходит в унаследованный host /dev.
@@ -376,7 +385,14 @@ echo "[Pivoted Root] Cleaning stale zygote sockets..."
 rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
 
 echo "[Pivoted Root] Launching guest Zygote & SystemServer via zygote_exec..."
+# На хосте shell/su/vivo-сервисы держат открытыми /dev/symphony-* и прочие
+# fd. Zygote отказывается форкать system_server с посторонними fd
+# ("JNI FatalError: Not allowlisted (10): /dev/symphony-app-cmd"), поэтому
+# перед exec закрываем всё, что унаследовали сверх stdin/stdout/stderr.
+# Закрытие делаем в busybox ash: mksh падает на `exec N>&-` для незанятого fd.
 if [ -s /data/origing-si/guest_sdk ]; then
-    exec /system/bin/sh /data/origing-si/guest_classpath.sh "$(cat /data/origing-si/guest_sdk)" /data/zygote_exec
+    exec "$BB" ash -c 'i=3; while [ "$i" -le 255 ]; do eval "exec $i>&-"; i=$((i+1)); done
+exec /system/bin/sh /data/origing-si/guest_classpath.sh "$(cat /data/origing-si/guest_sdk)" /data/zygote_exec'
 fi
-exec /data/zygote_exec
+exec "$BB" ash -c 'i=3; while [ "$i" -le 255 ]; do eval "exec $i>&-"; i=$((i+1)); done
+exec /data/zygote_exec'
