@@ -221,6 +221,32 @@ fi
 $BB mount | grep -q "$ROOTFS/vendor "      || $BB mount --bind /vendor "$ROOTFS/vendor"
 [ -d /odm ]          && { $BB mount | grep -q "$ROOTFS/odm "          || $BB mount --bind /odm "$ROOTFS/odm"; }
 [ -d /vendor_dlkm ]  && { $BB mount | grep -q "$ROOTFS/vendor_dlkm "  || $BB mount --bind /vendor_dlkm "$ROOTFS/vendor_dlkm"; }
+# --- 2026-12-10: qti-testscripts ломает init внутри контейнера -------------
+# В /vendor/etc/init/hw/init.qcom.rc (и .../init.qcom.dl.rc) есть
+#   service qti-testscripts ... seclabel u:r:qti-testscripts:s0
+#   on property:sys.boot_completed=1
+#       start qti-testscripts
+# Политика GSI-образа не знает домен qti-testscripts, поэтому init при
+# setexeccon() получает EINVAL, пишет FATAL и падает (tombstone «init
+# second_stage», 16:08 и 18:06). init.qti.ufs.rc делает то же через
+# `exec u:r:vendor-qti-testscripts:s0 -- ...`. Готовим копии rc без этих
+# строк и bind-ом подменяем файлы ТОЛЬКО внутри rootfs (host /vendor не
+# трогаем).
+for _rc in "$ROOTFS/vendor/etc/init/hw/init.qcom.rc" \
+           "$ROOTFS/vendor/etc/init/hw/init.qcom.dl.rc" \
+           "$ROOTFS/vendor/etc/init/hw/init.qti.ufs.rc" \
+           "$ROOTFS/vendor/etc/init/hw/init.qti.kernel.test.rc"; do
+    [ -f "$_rc" ] || continue
+    grep -q "qti-testscripts" "$_rc" 2>/dev/null || continue
+    _out="$STAGE/$(basename "$_rc").gsi"
+    sed -e 's/^\([[:space:]]*\)start qti-testscripts[[:space:]]*$/\1# start qti-testscripts: disabled (GSI) /' \
+        -e 's/^\([[:space:]]*\)seclabel u:r:.*qti-testscripts:s0[[:space:]]*$/\1# seclabel qti-testscripts: disabled (GSI) /' \
+        -e 's/exec u:r:.*qti-testscripts:s0 -- /exec -- /' \
+        "$_rc" > "$_out" 2>/dev/null || continue
+    if $BB mount --bind "$_out" "$_rc" 2>/dev/null; then
+        echo "Patched $(basename "$_rc"): qti-testscripts disabled (GSI)"
+    fi
+done
 # apexd — host-демон: system_server контейнера парсит пути, которые видит host
 # apexd (/system/apex, /system_ext/apex). Держим одинаковые пути.
 if [ -d /system_ext/apex ]; then

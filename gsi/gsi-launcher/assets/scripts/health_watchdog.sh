@@ -23,6 +23,9 @@ SS_TIMEOUT="${SS_TIMEOUT:-300}"
 BAT_MIN="${BAT_MIN:-5}"
 RESTART_WINDOW="${RESTART_WINDOW:-120}"
 RESTART_MAX="${RESTART_MAX:-3}"
+# Сколько секунд подряд гостевой system_server может отсутствовать ПОСЛЕ
+# boot_completed, прежде чем считать сессию мёртвой и вернуть host UI.
+LOST_TIMEOUT="${LOST_TIMEOUT:-45}"
 
 START=$(date +%s)
 SEEN_TIME=0
@@ -31,6 +34,14 @@ BOOT_OK=0
 LAST_PID=0
 RESTARTS=0
 REASON=""
+LOST_SINCE=0
+
+# guest_ns_alive — есть ли хоть один процесс в контейнерном mount-ns.
+# Точный признак — /postinstall (pivot_root в 40_inner.sh). Проверять гость
+# через pidof нельзя: у host тоже есть zygote/system_server/surfaceflinger.
+guest_ns_alive() {
+    $BB grep -ql " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null
+}
 
 while :; do
     # Если host уже вернулся (50_return штатно завершил сессию) — выходим.
@@ -62,6 +73,24 @@ while :; do
     if [ "$RESTARTS" -ge "$RESTART_MAX" ]; then
         REASON="system_server restarted ${RESTARTS}x"
         break
+    fi
+
+    # --- гость умер после успешной загрузки --------------------------
+    # Watchdog гостя убивает system_server (60 с блокировки), zygote выходит
+    # и больше не поднимается: сессия фактически мертва, а host zygote/SF
+    # выключены suppressor-циклом. Без возврата устройство висит с чёрным
+    # экраном до сброса по watchdog. Так было 10.12: гость завис в
+    # nativeAcquireSuspendBlocker -> Watchdog -> GOODBYE, host UI не вернулся.
+    # Ждём не только пропажи system_server, но и исчезновения контейнерного
+    # mount-ns: если гостевой zygote жив, system_server перезапустится сам.
+    if [ "$BOOT_OK" = "1" ] && [ -z "$PID" ] && ! guest_ns_alive; then
+        [ "$LOST_SINCE" = "0" ] && LOST_SINCE=$NOW
+        if [ $((NOW - LOST_SINCE)) -ge "$LOST_TIMEOUT" ]; then
+            REASON="guest session dead (container ns gone, ${LOST_TIMEOUT}s)"
+            break
+        fi
+    else
+        LOST_SINCE=0
     fi
 
     # --- boot completed ---------------------------------------------

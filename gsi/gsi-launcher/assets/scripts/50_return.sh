@@ -27,6 +27,9 @@ export BB STAGE ROOTFS
 
 # APK: фиксируем время возврата host (длительность сессии).
 date +%s > "$STAGE/data/session_end" 2>/dev/null || true
+# Сначала снимаем маркер живой сессии: suppressor.sh увидит это и выйдет сам,
+# перестав гасить host zygote/SF во время возврата.
+rm -f "$STAGE/data/session_alive" 2>/dev/null
 
 # --- Надёжное определение гостевых процессов -------------------------------
 # НЕЛЬЗЯ определять гостя по подстроке "z9_stage" в /proc/<pid>/mountinfo:
@@ -130,12 +133,25 @@ VTS=/sys/class/vts/vivo_ts/status
 [ -w "$VTS/force_normal" ] && echo 0 > "$VTS/force_normal" 2>/dev/null || true
 
 # 1. Гасим suppressor по pid-файлу (30_takeover.sh пишет его при старте).
-#    Резервный вариант — поиск по cmdline (busybox тоже матчится).
+#    Новый suppressor — отдельный файл suppressor.sh; старый (инлайновый
+#    while-цикл) ищется по cmdline: busybox тоже матчится, поэтому шаблон
+#    в скобках. Раньше pkill использовал экранированный шаблон, которого в
+#    реальном cmdline нет, и suppressor переживал возврат, продолжая гасить
+#    host zygote/SF (чёрный экран до сброса по watchdog).
 if [ -f "$STAGE/data/suppressor.pid" ]; then
     SPID=$(cat "$STAGE/data/suppressor.pid" 2>/dev/null)
     [ -n "$SPID" ] && kill -9 "$SPID" 2>/dev/null || true
     rm -f "$STAGE/data/suppressor.pid"
 fi
+pkill -9 -f "[s]uppressor.sh" 2>/dev/null || true
+# PMIC-watchdog guard: выходит сам по снятому session_alive, но добиваем
+# по pid-файлу, чтобы не пережил возврат и не держал узел в 0 после него.
+if [ -f "$STAGE/data/wdog_guard.pid" ]; then
+    WPID=$(cat "$STAGE/data/wdog_guard.pid" 2>/dev/null)
+    [ -n "$WPID" ] && kill -9 "$WPID" 2>/dev/null || true
+    rm -f "$STAGE/data/wdog_guard.pid"
+fi
+pkill -9 -f "[w]dog_guard.sh" 2>/dev/null || true
 for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
     if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q "init.svc.zygote_secondary"; then
@@ -340,6 +356,23 @@ if ! pidof surfaceflinger >/dev/null 2>&1 || ! pidof system_server >/dev/null 2>
     echo "host UI retry: system_server=$(pidof system_server 2>/dev/null) zygote=$(pidof zygote64 2>/dev/null) sf=$(pidof surfaceflinger 2>/dev/null)"
 fi
 
+# 5a-bis. vivo_daemon: возвращаем из SIGSTOP ТОЛЬКО когда host system_server
+#     уже жив. Иначе HangVivo снова увидит пропажу SS и взведёт PMIC-watchdog
+#     (см. 30_takeover.sh). Если SS так и не поднялся, оставляем daemon
+#     остановленным — безопаснее, чем гарантированный сброс через ~6 минут.
+if [ -f "$STAGE/data/vivo_daemon_stopped.pid" ]; then
+    VD=$(cat "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null)
+    if pidof system_server >/dev/null 2>&1; then
+        [ -n "$VD" ] && kill -CONT "$VD" 2>/dev/null || true
+        # Подстраховка: если pid сменился, будим любой текущий vivo_daemon.
+        for v in $(pidof vivo_daemon 2>/dev/null); do kill -CONT "$v" 2>/dev/null || true; done
+        echo "vivo_daemon возобновлён (SIGCONT pid=${VD:-?})"
+    else
+        echo "WARN: host system_server не поднялся — vivo_daemon оставлен остановленным"
+    fi
+    rm -f "$STAGE/data/vivo_daemon_stopped.pid"
+fi
+
 # 5b. WiFi: 30_takeover.sh останавливал host wificond (его место занимал
 #     гостевой). Возвращаем host-сервисы и включаем Wi-Fi, иначе wlan0
 #     остаётся DOWN после выхода из контейнера.
@@ -374,14 +407,28 @@ if [ -f "$STAGE/data/orig_autosleep" ] && [ -w "$AUTO" ]; then
     rm -f "$STAGE/data/orig_autosleep" 2>/dev/null
 fi
 [ -w /sys/power/wake_unlock ] && echo "z9_gsi_session" > /sys/power/wake_unlock 2>/dev/null || true
-# 7b. gh-watchdog держим включённым (disable=0). Выключение останавливает
-#    петтинг и через ~10 минут железо сбрасывается по PMIC_WATCHDOG_S2
-#    (подтверждено kmsg предыдущей сессии).
+# 7b. gh-watchdog: он всё время остаётся ВКЛЮЧЁННЫМ (disable=0) — это условие
+#    работы pet_watchdog. Если каким-то образом оказался 1, обратно 0 драйвер
+#    уже не примет, спасёт только перезагрузка; здесь только фиксируем факт.
 GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
 if [ -e "$GHW" ]; then
-    [ "$(cat "$GHW" 2>/dev/null)" = "1" ] && echo 0 > "$GHW" 2>/dev/null
-    echo "gh-watchdog: disable=$(cat "$GHW" 2>/dev/null)"
+    echo "gh-watchdog: disable=$(cat "$GHW" 2>/dev/null) (должен быть 0)"
 fi
+# 7c. system_suspend мы больше не перезапускаем и dummy в /sys/power/state не
+#    вешаем (это и вешало гостевой PowerManagerService). Осталась только
+#    уборка следов прошлых сессий.
+if [ -f "$STAGE/data/suspend_fs_bound" ]; then
+    umount /sys/power/state 2>/dev/null || umount -l /sys/power/state 2>/dev/null || true
+    HOSTSUS=$(pidof android.system.suspend-service 2>/dev/null)
+    if [ -n "$HOSTSUS" ]; then
+        $BB nsenter -t "$HOSTSUS" -m -- $BB umount /sys/power/state 2>/dev/null \
+            || $BB nsenter -t "$HOSTSUS" -m -- $BB umount -l /sys/power/state 2>/dev/null \
+            || true
+    fi
+    rm -f "$STAGE/data/suspend_fs_bound" 2>/dev/null
+    echo "host /sys/power/state: снят dummy от прошлой сессии"
+fi
+rm -f "$STAGE/data/suspend_host_restarted" 2>/dev/null
 # 8. Возвращаем исходный SELinux. Восстанавливаем только если host изначально
 #    был Enforcing (флаг пишет 30_takeover.sh).
 if [ "$ORIG_ENF" = "1" ] && [ "$(getenforce 2>/dev/null)" = "Permissive" ]; then

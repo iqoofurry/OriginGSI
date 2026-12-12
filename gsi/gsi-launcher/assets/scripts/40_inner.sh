@@ -79,6 +79,68 @@ content call --uri content://media --method scan_volume --arg external_primary 2
 STORAGEDIAG
 chmod 755 /data/local/tmp/storage_diag.sh 2>/dev/null || true
 
+# ---------------------------------------------------------------------------
+# Блокировка гостевого suspend.
+# Контейнер делит ядро с host: когда экран гаснет, гостевой system_suspend
+# пишет "mem" в /sys/power/state, вся система уходит в s2idle, и через
+# ~8-10 минут PMIC watchdog сбрасывает устройство
+# (vivoboot.bootreason=.../PMIC_WATCHDOG_S2). Legacy wakelock z9_gsi_session
+# этот путь не блокирует. Подменяем /sys/power/state внутри mount-namespace
+# контейнера на обычный файл: запись "mem" никуда не идёт, host не затронут.
+NOSTATE=/data/local/tmp/nostate
+echo mem > "$NOSTATE" 2>/dev/null || true
+if $BB mount --bind "$NOSTATE" /sys/power/state 2>/dev/null; then
+    echo "[Pivoted Root] suspend: заблокирован (guest /sys/power/state -> dummy)"
+else
+    echo "[Pivoted Root] WARN: suspend block failed"
+fi
+
+# ---------------------------------------------------------------------------
+# Хранилище: держим /storage/emulated/0 живым.
+# Гостевой init/vold иногда перевешивает /data/media/0 на /storage/emulated
+# (без /0), из-за чего MediaProvider не может создать файл скриншота.
+# Раз в 2 секунды проверяем и восстанавливаем стандартную раскладку.
+# 2026-12-10: после unshare собственный namespace у system_server/zygote,
+# поэтому правка только в контейнерном ns до MediaProvider не доходит.
+# storage_fix.sh выполняется в каждом нужном ns через nsenter.
+cat > /data/local/tmp/storage_fix.sh <<'STORAGEFIX'
+#!/system/bin/sh
+if ! grep -q ' /storage/emulated/0 ' /proc/self/mountinfo 2>/dev/null; then
+    umount -l /storage/emulated 2>/dev/null
+    umount -l /storage/emulated/0 2>/dev/null
+    rm -f /storage/emulated/0 2>/dev/null
+    mkdir -p /storage/emulated/0 /storage/self 2>/dev/null
+    ln -sfn /storage/emulated/0 /storage/self/primary 2>/dev/null
+    mount --bind /data/media/0 /storage/emulated/0 2>/dev/null
+    echo "$(date) storage fix ns=$(readlink /proc/self/ns/mnt) ok=$(grep -c ' /storage/emulated/0 ' /proc/self/mountinfo 2>/dev/null)" >> /data/storage_loop.log
+fi
+if ! grep -q ' /mnt/user/0/emulated ' /proc/self/mountinfo 2>/dev/null; then
+    mkdir -p /mnt/user/0/emulated 2>/dev/null
+    mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null
+fi
+STORAGEFIX
+cat > /data/local/tmp/storage_loop.sh <<'STORAGELOOP'
+#!/system/bin/sh
+BB=$(which busybox 2>/dev/null || echo /data/adb/ksu/bin/busybox)
+[ -x "$BB" ] || BB=/system/bin/busybox
+/system/bin/sh /data/local/tmp/storage_fix.sh
+while true; do
+    /system/bin/sh /data/local/tmp/storage_fix.sh
+    for _p in $(pidof system_server 2>/dev/null; pidof zygote64 2>/dev/null; \
+                pidof com.android.providers.media.module 2>/dev/null); do
+        [ -n "$_p" ] && $BB nsenter -t "$_p" -m -- /system/bin/sh /data/local/tmp/storage_fix.sh 2>/dev/null
+    done
+    sleep 2
+done
+STORAGELOOP
+chmod 755 /data/local/tmp/storage_loop.sh /data/local/tmp/storage_fix.sh 2>/dev/null || true
+if [ -x /system/bin/setsid ]; then
+    setsid /system/bin/sh /data/local/tmp/storage_loop.sh < /dev/null > /dev/null 2>&1 &
+else
+    /system/bin/sh /data/local/tmp/storage_loop.sh < /dev/null > /dev/null 2>&1 &
+fi
+echo "[Pivoted Root] storage keeper запущен"
+
 echo "[Pivoted Root] Binder-ноды (если host отдаёт только binderfs)..."
 # [БЕЗОПАСНО] создание symlink в /dev ВНУТРИ контейнерного namespace;
 # propagation на этом устройстве private (make-rprivate = EINVAL => уже private)
@@ -232,6 +294,30 @@ if pidof surfaceflinger >/dev/null 2>&1; then
 else
     echo "[Pivoted Root] !!! SurfaceFlinger DIED. Последние строки sf_stderr.log:"
     tail -n 25 /data/sf_stderr.log 2>/dev/null
+fi
+
+# Ждём регистрацию SurfaceFlingerAIDL в servicemanager ДО старта zygote.
+# Иначе system_server в SystemServer.startBootstrapServices ->
+# DisplayManagerService.<init> -> SurfaceControl.nativeGetCompositionDataspaces
+# блокируется навсегда (SF ещё не поднялся), и через 60 с гостевой Watchdog
+# убивает system_server: "WATCHDOG KILLING SYSTEM PROCESS ... GOODBYE".
+# Подтверждение: lc.txt 12-10 18:51:06-18:52:29 — SF умирает, SS 60 с ждёт
+# SurfaceFlingerAIDL, затем Watchdog.
+if pidof surfaceflinger >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 60 ]; do
+        service check SurfaceFlingerAIDL >/dev/null 2>&1 && break
+        # SF мог умереть, пока мы ждали — дальше запускать SS бессмысленно.
+        pidof surfaceflinger >/dev/null 2>&1 || break
+        i=$((i + 1))
+        sleep 0.5
+    done
+    if service check SurfaceFlingerAIDL >/dev/null 2>&1; then
+        echo "[Pivoted Root] SurfaceFlingerAIDL зарегистрирован (${i} тиков ожидания)"
+    else
+        echo "[Pivoted Root] !!! SurfaceFlingerAIDL не появился: SF pid=$(pidof surfaceflinger 2>/dev/null)"
+        tail -n 25 /data/sf_stderr.log 2>/dev/null
+    fi
 fi
 
 echo "[Pivoted Root] Starting BootAnimation..."

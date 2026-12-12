@@ -123,9 +123,10 @@ echo "SELinux mode: $(getenforce 2>/dev/null || echo unknown)"
 
 # --- Блокировка suspend -----------------------------------------------------
 # Вторая линия защиты: держим kernel-wakelock «z9_gsi_session» на весь сеанс,
-# 50_return.sh снимает его. На этом ядре /sys/power/wake_lock учитывается
-# только при autosleep (его нет), поэтому suspend он может не блокировать —
-# основной фикс от PMIC_WATCHDOG_S2 находится ниже (gh-watchdog НЕ выключать).
+# 50_return.sh снимает его. Замер 12.12: на этом ядре legacy wakelock suspend
+# НЕ блокирует (echo freeze в /sys/power/state проходит с rc=0), поэтому
+# основная защита — не трогать host system_suspend (см. ниже) и не давать
+# экрану гаснуть. Wakelock оставляем как безвредную страховку.
 # Перед захватом чистим остаток от прошлого сбоя, чтобы не накапливать имена.
 WL="z9_gsi_session"
 WLOCK=/sys/power/wake_lock
@@ -152,17 +153,56 @@ else
 fi
 
 # --- QCOM/Gunyah watchdog: НЕ ВЫКЛЮЧАТЬ ------------------------------------
-# Разбор kmsg последней сессии: pet_watchdog писал каждые ~10 с, но ровно
-# после записи 1 в gh-watchdog/disable петтинг прекратился, и через ~10 минут
-# устройство сбросилось с vivoboot.bootreason=.../PMIC_WATCHDOG_S2.
-# Значит именно этот watchdog надо держать ВКЛЮЧЁННЫМ (disable=0), иначе
-# железо ресетится по таймауту. Никаких записей 1 здесь быть не должно.
+# Проверено дважды (1.7.6 и 12.12): после записи 1 в gh-watchdog/disable
+# pet_watchdog прекращается, и через ~360 с устройство сбрасывается по
+# PMIC_WATCHDOG_S2. В рабочих 14-часовых сессиях (disable=0) pet_watchdog
+# шёл каждые ~15 с и сбросов не было. Поэтому watchdog держим ВКЛЮЧЁННЫМ.
+# В upstream (skb8/OriginGSI 1.8.10) здесь стоит `echo 1` — именно это и
+# вызывает вылет; нашу версию НЕ откатывать к upstream.
+# Запись 0 уже выключенному драйвер отклоняет (rc=1) — тогда поможет только
+# перезагрузка, поэтому 1 не пишем никогда.
 GHW=/sys/bus/platform/drivers/gh-watchdog/hypervisor:qcom,gh-watchdog/disable
 if [ -e "$GHW" ]; then
-    [ "$(cat "$GHW" 2>/dev/null)" = "1" ] && echo 0 > "$GHW" 2>/dev/null
+    [ "$(cat "$GHW" 2>/dev/null)" = "1" ] && echo 0 > "$GHW" 2>/dev/null || true
     echo "gh-watchdog: disable=$(cat "$GHW" 2>/dev/null) (0 = включён, обязателен)"
 else
     echo "WARN: gh-watchdog disable node not found ($GHW)"
+fi
+
+# --- Host suspend: НЕ ТРОГАЕМ system_suspend --------------------------------
+# Найденная причина вылета (12.12): гостевой system_server живёт на host-сервисе
+# android.system.suspend-service (общий servicemanager). Его PowerManagerService
+# в конструкторе делает acquire_wake_lock -> waitForService("suspend_control").
+# Мы же на старте гасили и поднимали system_suspend, чтобы подсунуть ему dummy
+# /sys/power/state. Сервис успевал не зарегистрироваться, и гость навсегда
+# зависал в nativeAcquireSuspendBlocker; через 60 с Watchdog убивал
+# system_server, zygote выходил, сессия разваливалась, а suppressor продолжал
+# держать host zygote/SF выключенными (чёрный экран + сброс по watchdog).
+# Подтверждение: гостевой ANR anr_2026-12-10-17-14-33 (сессия 17:12):
+#   "main" Native ... getSystemSuspendServiceOnce -> waitForService
+#   -> nativeAcquireSuspendBlocker -> PowerManagerService.<init>
+# Плюс проверено 12.12: запись 0 в gh-watchdog/disable отклоняется драйвером
+# (rc=1), а legacy /sys/power/wake_lock на этом ядре suspend не блокирует
+# (echo freeze в state проходит с rc=0 и при удерживаемом wakelock).
+# Поэтому: сервис suspend не перезапускаем, dummy в его namespace не вешаем.
+# Экран в сессии держим включённым (svc power stayon true в UI activator),
+# а сам wakelock оставляем как безвредную вторую линию.
+rm -f "$STAGE/data/suspend_fs_bound" "$STAGE/data/suspend_host_restarted"
+if service check suspend_control >/dev/null 2>&1; then
+    echo "host suspend: system_suspend НЕ трогаем (suspend_control доступен)"
+else
+    # Сервис не поднят — поднимаем один раз и ждём регистрацию ДО старта гостя.
+    echo "WARN: suspend_control отсутствует — поднимаю system_suspend один раз"
+    setprop ctl.start system_suspend 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 40 ]; do
+        service check suspend_control >/dev/null 2>&1 && break
+        i=$((i + 1))
+        sleep 0.25
+    done
+    service check suspend_control >/dev/null 2>&1 \
+        && echo "host suspend: suspend_control зарегистрирован" \
+        || echo "!!! host suspend: suspend_control так и не появился — гостевой PowerManagerService зависнет"
 fi
 
 # --- SELinux: переключён выше, перед захватом wakelock ---------------------
@@ -301,7 +341,26 @@ fi
 # ИСКЛЮЧЕНИЕ: cameraserver гасим (см. ниже) — без camera-provider он
 # отдаёт NPE на ICameraService.addListener и роняет guest system_server.
 echo "=== [2/3] Stopping host UI processes ==="
-pkill -f "while true; do \[ \"\\\$(getprop init.svc.zygote)\"" 2>/dev/null || true
+# --- vivo_daemon: не даём взвести PMIC-watchdog ------------------------------
+# Причина вылетов (12.12): как только host system_server пропадает (мы его
+# штатно гасим ради гостя), vivo_daemon через несколько минут запускает
+# `sh`, который делает `vivo_wdt_monitor_start:0x03|300` и
+# `pmic_wdt_pet_timer_start:120/100/3`. Через ~350-360 с устройство
+# сбрасывается. init успевает вызвать `vivo_wdt_monitor_stop`, но таймер
+# всё равно стреляет (проверено три раза: 14:54, 15:49, 16:22).
+# SIGSTOP (а не kill) — init не перезапускает живой процесс. 50_return.sh
+# делает SIGCONT. Проверено 12.12: с остановленным vivo_daemon взводов
+# watchdog нет вообще, сессия живёт >10 мин.
+VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
+if [ -n "$VD" ]; then
+    echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
+    kill -STOP "$VD" 2>/dev/null \
+        && echo "vivo_daemon остановлен (SIGSTOP pid=$VD): PMIC-watchdog не взводится"
+fi
+# Остатки suppressor из прошлой сессии (новый — файл suppressor.sh,
+# старый — инлайновый while-цикл).
+pkill -9 -f "[s]uppressor.sh" 2>/dev/null || true
+pkill -9 -f "while true; do \[ \"\\\$(getprop init.svc.zygote)" 2>/dev/null || true
 setprop ctl.stop zygote 2>/dev/null || true
 setprop ctl.stop zygote_secondary 2>/dev/null || true
 setprop ctl.stop surfaceflinger 2>/dev/null || true
@@ -402,14 +461,81 @@ pkill -9 -f "getevent -l" 2>/dev/null || true
 pkill -9 -f "[u]sb_keeper_run.sh" 2>/dev/null || true
 pkill -9 -f "[t]ouch_keeper_run.sh" 2>/dev/null || true
 
-# Suppressor: гасим host zygote/SF пока жив контейнер (только ctl.stop,
-# никаких pidof-киллов, чтобы не убить гостевые процессы с теми же именами!)
-$SETSID $BB sh -c "while true; do \
-    [ \"\$(getprop init.svc.zygote)\" = running ] && setprop ctl.stop zygote; \
-    [ \"\$(getprop init.svc.zygote_secondary)\" = running ] && setprop ctl.stop zygote_secondary; \
-    [ \"\$(getprop init.svc.surfaceflinger)\" = running ] && setprop ctl.stop surfaceflinger; \
-    sleep 1; done" </dev/null >/dev/null 2>&1 &
-echo $! > "$STAGE/data/suppressor.pid"
+# Suppressor: гасим host zygote/SF, пока жив гостевой system_server.
+# Раньше это был однострочник в sh -c, и его нельзя было найти ни по pid-файлу
+# (pid принадлежал setsid-обёртке), ни по cmdline: pkill-шаблон в 50_return
+# содержал экранирование, которого в реальном cmdline нет. В итоге после
+# падения сессии suppressor продолжал жить и заново гасил host zygote/SF —
+# устройство висело с чёрным экраном до сброса по watchdog.
+# Теперь это отдельный файл: он сам выходит, когда гостя нет (нет
+# /postinstall-mount-namespace), а 50_return убивает его по pid-файлу.
+SUPP="$STAGE/data/suppressor.sh"
+cat > "$SUPP" <<'SUPPRESSOR'
+#!/system/bin/sh
+STAGE="/data/local/tmp/z9_stage"
+ALIVE="$STAGE/data/session_alive"
+GREP=/system/bin/grep
+# Свой PID пишем сами: при запуске через setsid $! — это PID обёртки,
+# а не цикла, и 50_return по такому pid-файлу никого не находил.
+echo $$ > "$STAGE/data/suppressor.pid" 2>/dev/null
+# Гасим host UI СРАЗУ, не дожидаясь /postinstall.
+# Раньше здесь был цикл ожидания контейнера: до 120 с watchdog не трогал
+# host zygote/SF, и init успевал перезапустить их 2-3 раза. Каждый такой
+# перезапуск system_server заставляет vivo_daemon взвести PMIC-watchdog
+# (wdog: vivo_wdt_monitor_start:0x03|300), а в сессии suspend заблокирован
+# и петтинга нет -> сброс через ~6 минут (PMIC_WATCHDOG_S2, 12.12).
+# Сессия уже стартовала, host UI всё равно должен быть погашен (это делает
+# и [2/3] выше), так что держим его выключенным с первой секунды.
+i=0
+while [ "$i" -lt 180 ]; do
+    [ -f "$ALIVE" ] || exit 0
+    $GREP -ql " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null && break
+    [ "$(getprop init.svc.zygote)" = running ] && setprop ctl.stop zygote
+    [ "$(getprop init.svc.zygote_secondary)" = running ] && setprop ctl.stop zygote_secondary
+    [ "$(getprop init.svc.surfaceflinger)" = running ] && setprop ctl.stop surfaceflinger
+    VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
+    if [ -n "$VD" ]; then
+        echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
+        kill -STOP "$VD" 2>/dev/null
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+n=0
+while :; do
+    # Маркер снимается 50_return.sh в самом начале возврата — выходим сразу,
+    # чтобы не гасить host UI, который он поднимает.
+    [ -f "$ALIVE" ] || exit 0
+    # Раз в 10 с проверяем сам контейнер: если гостевой mount-ns исчез,
+    # suppress больше не нужен.
+    n=$((n + 1))
+    if [ "$n" -ge 10 ]; then
+        n=0
+        $GREP -ql " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null || exit 0
+        # vivo_daemon мог перезапуститься — снова SIGSTOP.
+        VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
+        if [ -n "$VD" ]; then
+            echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
+            kill -STOP "$VD" 2>/dev/null
+        fi
+    fi
+    [ "$(getprop init.svc.zygote)" = running ] && setprop ctl.stop zygote
+    [ "$(getprop init.svc.zygote_secondary)" = running ] && setprop ctl.stop zygote_secondary
+    [ "$(getprop init.svc.surfaceflinger)" = running ] && setprop ctl.stop surfaceflinger
+    sleep 1
+done
+SUPPRESSOR
+chmod 755 "$SUPP" 2>/dev/null || true
+: > "$STAGE/data/session_alive"
+rm -f "$STAGE/data/suppressor.pid"
+$SETSID $BB sh "$SUPP" </dev/null >/dev/null 2>&1 &
+
+# --- PMIC-watchdog guard ----------------------------------------------------
+# Причина взвода — vivo_daemon (HangVivo), а не gh-watchdog: он видит
+# пропажу host system_server и через ~2.5 мин запускает `sh` с
+# `vivo_wdt_monitor_start:0x03|300`. Поэтому vivo_daemon выше переведён в
+# SIGSTOP на всю сессию (suppressor следит за перезапуском). Отдельный
+# сторож записи в enable_monitor больше не нужен.
 
 # --- USB-ADB keeper (проводной ADB) ----------------------------------------------
 # [ВАЖНО] Свойства глобальные: гостевой system_server (UsbDeviceManager)
@@ -476,13 +602,29 @@ if [ -f "$STAGE/data/health_watchdog_run.sh" ]; then
 fi
 
 # --- kmsg-логгер: чтобы после перезагрузки понять, что случилось с USB ---
+# Только один писатель: если прошлые сессии оставили `cat /dev/kmsg`, они
+# писали в тот же файл втроём (803 МБ и тройные дубли строк).
+pkill -9 -f "cat /dev/kmsg" 2>/dev/null || true
+sleep 0.3
+# Старый лог не удаляем, а откладываем в сторону (это единственный источник
+# для разбора прошлой сессии). Держим только один предыдущий.
+[ -f "$STAGE/data/kmsg.log" ] && mv -f "$STAGE/data/kmsg.log" "$STAGE/data/kmsg.prev.log" 2>/dev/null || true
 $SETSID $BB sh -c "cat /dev/kmsg > '$STAGE/data/kmsg.log' 2>/dev/null" </dev/null >/dev/null 2>&1 &
+
+# --- logcat-логгер (rotating 4x4MB, 30 мин) -------------------------------
+# Гостевые логи идут в host logd через общий /dev/socket/logdw. Нужен, чтобы
+# после сброса/зависания увидеть, например, "WATCHDOG KILLING SYSTEM PROCESS"
+# и на чём именно висел гость (kmsg этого не показывает).
+# Держим 2 часа (было 30 мин — не хватало на длинную сессию), 4 файла по 4 МБ.
+$SETSID $BB sh -c "timeout 7200 logcat -b all -v threadtime -r 4096 -n 4 -f '$STAGE/data/logcat.log'" </dev/null >/dev/null 2>&1 &
 
 # --- Снимки состояния на 20-й и 60-й секунде ------------------------------------
 # Нужны, чтобы понять, кто реально держит дисплей (host SF мог перезапуститься
 # после обрыва adb-сессии) и какой mnt-ns у процессов.
 cat > "$STAGE/data/diag.sh" <<'DIAG'
 #!/system/bin/sh
+BB=$(which busybox 2>/dev/null || echo /data/adb/ksu/bin/busybox)
+[ -x "$BB" ] || BB=/system/bin/busybox
 echo "=== diag $(date) ==="
 echo "-- ps --"
 ps -A -o pid,ppid,name,args 2>/dev/null | grep -E "zygote|surfaceflinger|system_server|bootanimation|wificond" | grep -v grep
@@ -498,6 +640,26 @@ for s in zygote zygote_secondary surfaceflinger bootanim adbd; do
 done
 echo "-- usb --"
 echo "sys.usb.config=$(getprop sys.usb.config)"
+# --- guest storage/media диагностика (external_primary) ---
+GPID=$(pidof system_server 2>/dev/null | awk '{print $1}')
+if [ -n "$GPID" ]; then
+    echo "-- guest sm list-volumes (pid=$GPID) --"
+    $BB nsenter -t "$GPID" -m -- /system/bin/sm list-volumes all 2>&1 | head -20
+    echo "-- guest MediaProvider volumes --"
+    $BB nsenter -t "$GPID" -m -- /system/bin/dumpsys activity provider com.android.providers.media.module 2>&1 \
+        | grep -A8 -E "mAttachedVolumes|Volume cache state:" | head -40
+    echo "-- guest dumpsys mount (volumes) --"
+    $BB nsenter -t "$GPID" -m -- /system/bin/dumpsys mount 2>&1 | grep -iE "volume|emulated" | head -30
+    echo "-- guest /storage paths --"
+    $BB nsenter -t "$GPID" -m -- /system/bin/ls -la /storage/emulated/0 /storage/self/primary 2>&1 | head -8
+    echo "-- guest content external --"
+    $BB nsenter -t "$GPID" -m -- /system/bin/content query --uri content://media/external/images/media --projection _id 2>&1 | head -5
+    MPID=$(pidof com.android.providers.media.module 2>/dev/null | awk '{print $1}')
+    if [ -n "$MPID" ]; then
+        echo "-- media provider ns storage (pid=$MPID) --"
+        $BB nsenter -t "$MPID" -m -- /system/bin/ls -la /storage/emulated/0 2>&1 | head -6
+    fi
+fi
 DIAG
 chmod 755 "$STAGE/data/diag.sh"
 $SETSID $BB sh -c "sleep 20; sh '$STAGE/data/diag.sh' > '$STAGE/data/diag_20s.log' 2>&1; \
@@ -560,18 +722,8 @@ while true; do
             fi
             DEF_IF=\$(ip route | grep -o 'dev [^ ]*' | head -n 1 | awk '{print \$2}')
             [ -n \"\$DEF_IF\" ] && ip route add default dev \"\$DEF_IF\" 2>/dev/null
-            # Приводим /storage к стандартной раскладке внутри контейнера.
-            # sm mount хостового vold здесь бесполезен: он не знает гостевой
-            # emulated-том и отвечает usage. Каталоги/симлинки готовим сами.
-            $BB nsenter -t \$PID -m /system/bin/sh -c '
-                umount -l /storage/emulated 2>/dev/null
-                umount -l /storage/emulated/0 2>/dev/null
-                mkdir -p /storage/emulated/0 /storage/self
-                ln -sfn /storage/emulated/0 /storage/self/primary
-                mount --bind /data/media/0 /storage/emulated/0 2>/dev/null
-                mount --bind /data/media/0 /mnt/user/0/emulated 2>/dev/null
-            '
-            # MediaProvider пополняет mAttachedVolumes через onScanVolume.
+            # Раскладку /storage держит storage_loop.sh (40_inner.sh); здесь
+            # только пополняем mAttachedVolumes через onScanVolume.
             # Сам том виден благодаря патчу StorageManager (синтетический
             # external_primary -> /storage/emulated/0).
             for si in 1 2 3; do
