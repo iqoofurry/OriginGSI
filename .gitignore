@@ -31,3 +31,7 @@ gsi/z9turbo/
 Thumbs.db
 *.swp
 *~
+
+# Локальные заметки
+STATUS.md
+STORAGE_EVOX.md
