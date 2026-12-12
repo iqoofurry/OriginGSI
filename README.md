@@ -413,5 +413,6 @@ su -c 'sh /data/local/tmp/z9_stage/50_return.sh'
 - Базовая структура скриптов — адаптация **OneLineage**.
 - Реализация под iQOO Z9 Turbo — **iqoofurry**.
 - GSI — **MisterZtr** (SourceForge).
+- Запуск EvoX — skb8
 - Evolution X GSI — **Doze-off / EvoX_treble** (GitHub).
 - LineageOS — команда **LineageOS**.
