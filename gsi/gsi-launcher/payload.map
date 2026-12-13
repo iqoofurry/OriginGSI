@@ -29,4 +29,5 @@ profiles/evox/zygote_exec|payload/xgsi/zygote_exec|755
 profiles/evox/guest_sdk|payload/xgsi/guest_sdk|644
 drop_uid|payload/drop_uid|755
 7zz|7zz|755
+netfix|scripts/netfix|755
 lib/libc++_shared.so|lib/libc++_shared.so|644

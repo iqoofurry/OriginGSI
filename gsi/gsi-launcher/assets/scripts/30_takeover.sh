@@ -451,6 +451,42 @@ for i in $(seq 1 40); do
 done
 echo "netd restarted: pid=$(pidof netd)"
 
+# --- netfix: BPF-карты netd для гостевых uid ---------------------------------
+# В OriginOS доступ приложений к сети включает вендорский
+# VivoNetworkManagementService: он пишет в eBPF-карты netd
+#   map_netd_uid_permission_map  1 байт, 0x0c = сеть разрешена
+#   map_netd_uid_owner_map       8 байт, [5]=0x10 = uid «свой» для netd
+# В GSI этого сервиса нет. Без записей eBPF-фильтр netd отдаёт
+# EPERM на socket()/sendmsg(), а DnsProxyListener получает uid без
+# resolv-netid -> nid:0 и "unknown host" (Firefox, вход в Google).
+# Заполняем карты сами для всех app-uid (>=10000); keeper добавляет
+# новые uid (установленные/запущенные приложения) на ходу.
+netfix_fill() {
+    [ -x "$STAGE/netfix" ] || return 0
+    [ -e /sys/fs/bpf/netd_shared/map_netd_uid_permission_map ] || return 0
+    _ss=$(pidof system_server 2>/dev/null | awk '{print $1}')
+    _uids=""
+    if [ -n "$_ss" ]; then
+        _uids=$($BB nsenter -t "$_ss" -m /system/bin/pm list packages -U 2>/dev/null \
+            | grep -o 'uid:[0-9]*' | cut -d: -f2)
+    fi
+    _uids="$_uids $(for _p in /proc/[0-9]*; do stat -c %u "$_p" 2>/dev/null; done)"
+    for _u in $(printf '%s\n' $_uids | sort -u); do
+        case "$_u" in ''|*[!0-9]*) continue ;; esac
+        [ "$_u" -ge 10000 ] || continue
+        "$STAGE/netfix" /sys/fs/bpf/netd_shared/map_netd_uid_permission_map \
+            set "$_u" 0c >/dev/null 2>&1
+        "$STAGE/netfix" /sys/fs/bpf/netd_shared/map_netd_uid_owner_map \
+            set "$_u" 0000100100000000 >/dev/null 2>&1
+    done
+}
+(
+    while [ ! -f "$STAGE/data/session_end" ]; do
+        netfix_fill
+        sleep 15
+    done
+) </dev/null >/dev/null 2>&1 &
+
 # media.codec: несовпадение AIDL хэшей между host mediaserver и гостевой
 # libmedia -> 2M-икловый спин в codec list lookup. Гасим только codecs.
 setprop ctl.stop media.codec 2>/dev/null || true
@@ -728,8 +764,8 @@ TAKEOVER_PID=$!
 echo "Takeover daemon PID: $TAKEOVER_PID"
 
 # --- UI activator ----------------------------------------------------------------
-# Ждём system_server гостя и доводим UI. bpftool — опционален (нет в stage ->
-# пропускается bpf-часть; маршруты чинит net_fix.sh).
+# Ждём system_server гостя и доводим UI. BPF-карты uid заполняет keeper
+# netfix_fill (запущен выше), маршруты — net_fix.sh.
 $SETSID $BB sh -c "
 BB=\"$BB\"
 [ -n \"\$BB\" ] || BB=\$(which busybox 2>/dev/null || echo /data/adb/ksu/bin/busybox)
@@ -753,17 +789,6 @@ while true; do
                 -c android.intent.category.HOME
             echo '[UI Activator] Home activated'
             $BB nsenter -t \$PID -m /system/bin/sh /data/local/tmp/fix_app_dirs.sh 2>/dev/null
-            if [ -x /system/bin/bpftool ] || [ -x \"$STAGE/bpftool\" ]; then
-                for uid in \$($BB nsenter -t \$PID -m /system/bin/pm list packages -U 2>/dev/null | grep -o 'uid:[0-9]*' | cut -d: -f2 | sort -u); do
-                    [ -n \"\$uid\" ] || continue
-                    b0=\$(printf \"%02x\" \$((uid & 0xff)))
-                    b1=\$(printf \"%02x\" \$(((uid >> 8) & 0xff)))
-                    b2=\$(printf \"%02x\" \$(((uid >> 16) & 0xff)))
-                    b3=\$(printf \"%02x\" \$(((uid >> 24) & 0xff)))
-                    $STAGE/bpftool map update pinned /sys/fs/bpf/netd_shared/map_netd_uid_permission_map \
-                        key hex \$b0 \$b1 \$b2 \$b3 value hex 0c 2>/dev/null || true
-                done
-            fi
             DEF_IF=\$(ip route | grep -o 'dev [^ ]*' | head -n 1 | awk '{print \$2}')
             [ -n \"\$DEF_IF\" ] && ip route add default dev \"\$DEF_IF\" 2>/dev/null
             # Раскладку /storage держит storage_loop.sh (40_inner.sh); здесь
