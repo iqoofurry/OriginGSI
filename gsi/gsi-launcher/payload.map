@@ -19,6 +19,7 @@ apk_export_logs.sh|scripts/apk_export_logs.sh|755
 apex_payload.sh|scripts/apex_payload.sh|755
 guest_classpath.sh|scripts/guest_classpath.sh|755
 profiles/lineage/framework_patched.jar|payload/framework_patched.jar|644
+profiles/lineage/services_patched.jar|payload/lineage/services_patched.jar|644
 profiles/lineage/libsensorservice_patched.so|payload/libsensorservice_patched.so|644
 profiles/lineage/zygote_exec|payload/zygote_exec|755
 profiles/evox/framework_patched.jar|payload/evox/framework_patched.jar|644

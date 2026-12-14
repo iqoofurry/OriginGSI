@@ -35,3 +35,12 @@ Thumbs.db
 # Локальные заметки
 STATUS.md
 STORAGE_EVOX.md
+
+# Личные заметки и разовый анализ — не для git
+jadx_svc.log
+bug/
+screens/
+logo/
+screenshot.png
+анимации.md
+дизайн.md
