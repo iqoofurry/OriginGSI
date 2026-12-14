@@ -37,8 +37,14 @@ PART="$TARGET/system.raw.part"
 rm -f "$PART"
 
 echo "=== extract: $IMGNAME (stream) ==="
-case "$ARCHIVE" in
-    *.xz|*.lzma)
+# Формат определяем по содержимому, а не по имени файла: в кэше приложения
+# любой архив называется gsi-<id>.7z, хотя EvoX приходит как .img.xz.
+# Если передать имя файла xz-потоку, 7zz молча выдаёт 0 байт и rc=0 —
+# именно это давало «код 10» (размер не совпал) на Evolution X.
+MAGIC=$($BB dd if="$ARCHIVE" bs=1 count=6 2>/dev/null \
+        | $BB od -An -tx1 2>/dev/null | $BB tr -d ' \n')
+case "$MAGIC" in
+    fd377a585a00*|5d0000*)
         LD_LIBRARY_PATH="$STAGE/lib" "$STAGE/7zz" e -so "$ARCHIVE" > "$PART"
         ;;
     *)
@@ -46,6 +52,12 @@ case "$ARCHIVE" in
         ;;
 esac
 rc=$?
+# Страховка: если поток отдал пусто, пробуем вытащить первый файл без имени.
+if [ "$rc" = "0" ] && [ ! -s "$PART" ]; then
+    echo "=== retry: извлекаю первый файл без имени ==="
+    LD_LIBRARY_PATH="$STAGE/lib" "$STAGE/7zz" e -so "$ARCHIVE" > "$PART"
+    rc=$?
+fi
 if [ "$rc" != "0" ]; then
     echo "FATAL: 7zz rc=$rc"
     rm -f "$PART"
