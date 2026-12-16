@@ -36,11 +36,37 @@ RESTARTS=0
 REASON=""
 LOST_SINCE=0
 
-# guest_ns_alive — есть ли хоть один процесс в контейнерном mount-ns.
-# Точный признак — /postinstall (pivot_root в 40_inner.sh). Проверять гость
-# через pidof нельзя: у host тоже есть zygote/system_server/surfaceflinger.
+# Признак гостевого процесса — device корня: /proc/<pid>/root у гостя
+# смонтирован с loop-образа, а не с host /. Это переживает umount -l
+# /postinstall (40_inner.sh) и не зависит от mount-ns (у host system_server
+# тоже свой ns). Иначе watchdog не видел гостя вовсе.
+HOST_ROOT_DEV=$(stat -L -c %d / 2>/dev/null)
+
 guest_ns_alive() {
-    $BB grep -ql " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null
+    for _p in /proc/[0-9]*; do
+        _pid=${_p#/proc/}
+        [ "$_pid" -gt 1 ] || continue
+        _rd=$(stat -L -c %d "$_p/root" 2>/dev/null) || continue
+        [ "$_rd" = "$HOST_ROOT_DEV" ] && continue
+        return 0
+    done
+    return 1
+}
+
+# guest_ss_pid — PID именно гостевого system_server.
+# ВАЖНО: pidof system_server возвращает и host-экземпляр. Раньше watchdog
+# брал первый pid и считал рестарты host system_server (и подмену host->guest)
+# рестартами гостя — из-за этого он гасил ЖИВУЮ сессию EvoX (20:23, status 137).
+guest_ss_pid() {
+    for _p in /proc/[0-9]*; do
+        _pid=${_p#/proc/}
+        [ "$(cat "$_p/comm" 2>/dev/null)" = "system_server" ] || continue
+        _rd=$(stat -L -c %d "$_p/root" 2>/dev/null) || continue
+        [ "$_rd" = "$HOST_ROOT_DEV" ] && continue
+        echo "$_pid"
+        return 0
+    done
+    return 1
 }
 
 while :; do
@@ -49,7 +75,7 @@ while :; do
 
     sleep 10
     NOW=$(date +%s)
-    PID=$(pidof system_server 2>/dev/null | awk '{print $1}')
+    PID=$(guest_ss_pid)
 
     # Первое появление гостевого system_server: с этого момента отсчитываем
     # таймаут boot_completed (prepare контейнера может идти долго).

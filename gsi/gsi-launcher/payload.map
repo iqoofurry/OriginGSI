@@ -24,6 +24,7 @@ profiles/lineage/libsensorservice_patched.so|payload/libsensorservice_patched.so
 profiles/lineage/zygote_exec|payload/zygote_exec|755
 profiles/evox/framework_patched.jar|payload/evox/framework_patched.jar|644
 profiles/evox/services_patched.jar|payload/evox/services_patched.jar|644
+profiles/evox/libsensorservice_patched.so|payload/evox/libsensorservice_patched.so|644
 profiles/evox/classpath.exports|payload/evox/classpath.exports|644
 profiles/evox/boot.properties|payload/evox/boot.properties|644
 profiles/evox/zygote_exec|payload/xgsi/zygote_exec|755

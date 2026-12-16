@@ -3,6 +3,9 @@
 # apk_export_logs.sh — собрать диагностические логи в один архив.
 # Пишет только в $STAGE/data; host /sdcard не трогает.
 # Вывод: EXPORT_OK <путь>
+#
+# Большие логи (kmsg/logcat) не копируются целиком: в архив попадает
+# только хвост, иначе экспорт занимал сотни секунд и упирался в таймаут.
 # =====================================================================
 STAGE="/data/local/tmp/z9_stage"
 D="$STAGE/data"
@@ -16,22 +19,40 @@ TMP="$D/logs_export.tmp"
 rm -rf "$TMP"
 mkdir -p "$TMP"
 
-copy() {
-    [ -f "$1" ] && cp -f "$1" "$TMP/$2" 2>/dev/null
+BIG=$((8 * 1024 * 1024))
+SMALL=$((2 * 1024 * 1024))
+
+# take <файл> <имя в архиве> [лимит байт]
+take() {
+    src="$1"; dst="$2"; lim="${3:-$SMALL}"
+    [ -f "$src" ] || return 0
+    size=$(stat -c%s "$src" 2>/dev/null)
+    [ -n "$size" ] || size=0
+    if [ "$size" -gt "$lim" ]; then
+        if [ -n "$BB" ] && [ -x "$BB" ]; then
+            "$BB" tail -c "$lim" "$src" > "$TMP/$dst" 2>/dev/null \
+                && echo "... обрезано до последних $lim байт (было $size)" > "$TMP/$dst.trunc"
+        else
+            tail -c "$lim" "$src" > "$TMP/$dst" 2>/dev/null
+        fi
+    else
+        cp -f "$src" "$TMP/$dst" 2>/dev/null
+    fi
 }
-copy "$D/takeover.log" takeover.log
-copy "$D/run.log" run.log
-copy "$D/watchdog.log" watchdog.log
-copy "$D/return.log" return.log
-copy "$D/volpanic.log" volpanic.log
-copy "$D/kmsg.log" kmsg.log
-copy "$D/logcat.log" logcat.log
-copy "$D/diag_20s.log" diag_20s.log
-copy "$D/diag_60s.log" diag_60s.log
-copy "$STAGE/rootfs/data/zygote_stderr.log" zygote_stderr.log
-copy "$STAGE/rootfs/data/sf_stderr.log" sf_stderr.log
-copy "$STAGE/rootfs/data/anim.log" anim.log
-copy "$STAGE/rootfs/data/boot_failures.log" boot_failures.log
+
+take "$D/takeover.log" takeover.log
+take "$D/run.log" run.log
+take "$D/watchdog.log" watchdog.log
+take "$D/return.log" return.log
+take "$D/volpanic.log" volpanic.log
+take "$D/kmsg.log" kmsg.log "$BIG"
+take "$D/logcat.log" logcat.log "$BIG"
+take "$D/diag_20s.log" diag_20s.log
+take "$D/diag_60s.log" diag_60s.log
+take "$STAGE/rootfs/data/zygote_stderr.log" zygote_stderr.log
+take "$STAGE/rootfs/data/sf_stderr.log" sf_stderr.log
+take "$STAGE/rootfs/data/anim.log" anim.log
+take "$STAGE/rootfs/data/boot_failures.log" boot_failures.log
 
 {
     echo "date=$(date)"

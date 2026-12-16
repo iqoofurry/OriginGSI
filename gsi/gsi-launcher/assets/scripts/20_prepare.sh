@@ -31,6 +31,7 @@ case "$ACTIVE" in
 esac
 PATCH_DIR="$STAGE/profiles/$PROFILE"
 [ -d "$PATCH_DIR" ] || PATCH_DIR="$STAGE"
+PAYLOAD_DIR="$STAGE/payloads/$PROFILE"
 IMAGE="$STAGE/images/$ACTIVE/system.raw"
 # Гостевая /data — отдельный sparse ext4-образ (1.7.0+), общий для
 # Lineage Vanilla/GApps и отдельный для Evolution X.
@@ -74,6 +75,49 @@ for m in $($BB grep "z9_stage" /proc/self/mountinfo 2>/dev/null \
     echo "  leak repair: umount $m"
     $BB umount -l "$m" 2>/dev/null || true
 done
+# [БЕЗОПАСНО] mountinfo для ext4-loop показывает источник /dev/block/loopN,
+# а не имя backing-файла. Если loop был отвязан/перепривязан к нашему
+# payload, тронутой оказывается и host-точка (так был загрязнён host /apex).
+# Проверяем backing_file каждого loop из host-маунтов и снимаем только
+# чужие маунты ВНЕ $STAGE (rootfs самого стейджа не трогаем).
+for _pair in $($BB awk '$3 ~ /^7:/ {print $5 "|" $3}' /proc/self/mountinfo 2>/dev/null \
+        | $BB sort -u); do
+    _mnt=${_pair%%|*}
+    _dev=${_pair##*|}
+    _minor=${_dev#7:}
+    _n=$((_minor / 8))
+    _bf=$($BB cat "/sys/block/loop$_n/loop/backing_file" 2>/dev/null | tr -d '\r\n')
+    case "$_bf" in
+        *z9_stage*|*payload_*)
+            case "$_mnt" in
+                "$STAGE"|"$STAGE"/*) ;;
+                *)
+                    echo "  leak repair(loop): umount $_mnt (loop$_n -> $_bf)"
+                    $BB umount -l "$_mnt" 2>/dev/null || true
+                    ;;
+            esac
+            ;;
+    esac
+done
+
+# alloc_loop — выбрать loop вне диапазонов host /apex (0..44) и старых
+# payload-loop (50..86). losetup -f может вернуть minor, который host всё
+# ещё держит в mountinfo (после отвязки/гонки), поэтому исключаем и такие.
+alloc_loop() {
+    local n dev minor_byte
+    for n in $(seq 170 -1 100); do
+        [ -d "/sys/block/loop$n" ] || continue
+        dev="/dev/block/loop$n"
+        if [ ! -e "$dev" ]; then
+            $BB mknod "$dev" b 7 $((n * 8)) 2>/dev/null || continue
+        fi
+        $BB losetup -a 2>/dev/null | $BB grep -q "^$dev:" && continue
+        $BB grep -q " 7:$((n * 8)) " /proc/self/mountinfo 2>/dev/null && continue
+        echo "$dev"
+        return 0
+    done
+    $BB losetup -f 2>/dev/null
+}
 
 # audit_leak <label> — проверка после каждой опасной секции.
 # НАЙДЕННОЕ НА УСТРОЙСТВЕ: /proc/mounts показывает ЛОЖНЫЕ строки
@@ -138,7 +182,7 @@ if ! $BB mount | grep -q "$ROOTFS "; then
     for l in $($BB losetup -a 2>/dev/null | grep -F "$IMAGE" | cut -d: -f1); do
         $BB losetup -d "$l" 2>/dev/null || true
     done
-    LOOP=$($BB losetup -f 2>/dev/null)
+    LOOP=$(alloc_loop)
     [ -n "$LOOP" ] || { echo "FATAL: нет свободного loop-устройства"; exit 1; }
     # НАЙДЕННОЕ НА УСТРОЙСТВЕ: kernel-loop не имеет прав на чтение файлов с
     # лейблом shell_data_file (I/O error без avc в dmesg). /data здесь f2fs
@@ -313,6 +357,15 @@ fi
 $BB mount | grep -q "$ROOTFS/vendor "      || $BB mount --bind /vendor "$ROOTFS/vendor"
 [ -d /odm ]          && { $BB mount | grep -q "$ROOTFS/odm "          || $BB mount --bind /odm "$ROOTFS/odm"; }
 [ -d /vendor_dlkm ]  && { $BB mount | grep -q "$ROOTFS/vendor_dlkm "  || $BB mount --bind /vendor_dlkm "$ROOTFS/vendor_dlkm"; }
+# bind наследует propagation ИСТОЧНИКА (/vendor на Android — shared), поэтому
+# вложенные bind-ы под ним (патч init.qcom.rc ниже) утекали на host /vendor.
+# Изолируем смонтированные сюда host-разделы, иначе init внутри контейнера
+# подменяет host-скрипты (инцидент: MOUNT-ПРОТЕЧКА на /vendor/etc/init/hw).
+for _hp in vendor odm vendor_dlkm; do
+    [ -d "$ROOTFS/$_hp" ] || continue
+    $BB mount --make-rprivate "$ROOTFS/$_hp" 2>/dev/null || \
+        $BB mount --make-rslave "$ROOTFS/$_hp" 2>/dev/null || true
+done
 # --- 2026-12-10: qti-testscripts ломает init внутри контейнера -------------
 # В /vendor/etc/init/hw/init.qcom.rc (и .../init.qcom.dl.rc) есть
 #   service qti-testscripts ... seclabel u:r:qti-testscripts:s0
@@ -440,6 +493,11 @@ for m in $($BB awk -v p="$ROOTFS/apex" 'index($0,p) {print $2}' /proc/mounts 2>/
 done
 $BB umount -l "$ROOTFS/apex" 2>/dev/null || true
 $BB mount -t tmpfs tmpfs "$ROOTFS/apex"
+# Секция 9 биндит host /system/apex поверх GSI-каталога; после неудачного
+# прогона этот bind остаётся и на следующем старте скрывает GSI-APEX'ы от
+# секции 8 (glob видел host-файлы). Снимаем его ДО распаковки; секция 9
+# смонтирует заново.
+$BB umount -l "$ROOTFS/system/apex" 2>/dev/null || true
 if [ -f "$STAGE/clean_apex_info_list.xml" ]; then
     cp "$STAGE/clean_apex_info_list.xml" "$ROOTFS/apex/apex-info-list.xml"
 else
@@ -457,7 +515,8 @@ echo "=== 8. Direct-mounting GSI APEX payloads ==="
 # НАЙДЕННОЕ НА УСТРОЙСТВЕ (повторные прогоны): секция 9 биндит HOST /system/apex
 # ПОВЕРХ GSI-корня — на следующем прогоне glob видит vivo-файлы, GSI-capex
 # теряются, BCP обрезается (nfcservices!), NCDFE. Поэтому ИСТИНА — кэш
-# $STAGE/payload_*.img: сначала монтируем его, glob capex — только для новых.
+# $STAGE/payloads/<профиль>/payload_*.img: сначала монтируем его, glob
+# capex — только для новых.
 mount_payload_file() {
     local SRC="$1" TARGET="$2" IMG="$3" DEST LOOP vdir minor
     case "$TARGET" in
@@ -483,7 +542,7 @@ mount_payload_file() {
     # при каждом прогоне — секция 7 umount'ит маунты, но не detach'ит loop).
     LOOP=$(stage_loops "$IMG" | head -n 1)
     if [ -z "$LOOP" ]; then
-        LOOP=$($BB losetup -f 2>/dev/null)
+        LOOP=$(alloc_loop)
         [ -n "$LOOP" ] || { echo "FATAL: нет свободного loop-устройства"; return 0; }
         $BB losetup "$LOOP" "$IMG" || { echo "losetup failed for $TARGET"; return 0; }
     else
@@ -503,8 +562,26 @@ mount_payload_file() {
         fi
     done
 }
-# [1/2] Кэш IMG — стабильный источник (переживает тень секции 9)
-for IMG in "$STAGE"/payload_*.img; do
+# [1/2] Кэш IMG — стабильный источник (переживает тень секции 9).
+# Кэш свой на профиль: у Lineage и EvoX одинаковые имена APEX-модулей
+# содержат разные файлы (например, telephonycore: в Lineage нет priv-app,
+# в EvoX есть TelecomServiceResources), поэтому общий кэш ломал EvoX.
+mkdir -p "$PAYLOAD_DIR"
+# Старый общий кэш собран из другого профиля — убираем, он пересоберётся.
+for old in "$STAGE"/payload_apex-*.img "$STAGE"/payload_com_android_*.img; do
+    [ -f "$old" ] && rm -f "$old" 2>/dev/null
+done
+# Отцепляем loop'ы, чей файл только что удалён: иначе они висят на
+# удалённых inode и тратят /dev/loop*. Здесь section 7 уже сняла все маунты
+# rootfs/apex, поэтому payload-loop'ы свободны.
+# ВАЖНО: без "${_l#*(}" — mksh принимает "(" за начало extglob-группы и
+# «съедает» остаток скрипта до ближайшей ")", из-за чего секция 8 молча
+# пропускалась и EvoX оставался без payload'ов.
+for _l in $($BB losetup -a 2>/dev/null | $BB grep -F "($STAGE/payload_"); do
+    _dev=${_l%%:*}
+    $BB losetup -d "$_dev" 2>/dev/null || true
+done
+for IMG in "$PAYLOAD_DIR"/payload_*.img; do
     [ -f "$IMG" ] || continue
     b=$(basename "$IMG" .img)
     case "$b" in
@@ -521,8 +598,8 @@ for f in "$ROOTFS"/system/apex/*.capex "$ROOTFS"/system/apex/*.apex; do
         echo "Не удалось прочитать имя модуля APEX: $f"
         continue
     }
-    IMG="$STAGE/payload_apex-$TARGET.img"
-    legacy="$STAGE/payload_$(echo "$TARGET" | tr '.' '_').img"
+    IMG="$PAYLOAD_DIR/payload_apex-$TARGET.img"
+    legacy="$PAYLOAD_DIR/payload_$(echo "$TARGET" | tr '.' '_').img"
     if [ ! -f "$IMG" ] && [ -f "$legacy" ]; then IMG="$legacy"; fi
     mount_payload_file "$f" "$TARGET" "$IMG"
 done
@@ -703,7 +780,7 @@ fi
 # --- 5.4 loop-mount образа ------------------------------------------------
 LOOP=$($BB losetup -a 2>/dev/null | grep -F "$USERDATA" | cut -d: -f1 | head -n 1)
 if [ -z "$LOOP" ]; then
-    LOOP=$($BB losetup -f 2>/dev/null)
+    LOOP=$(alloc_loop)
     [ -n "$LOOP" ] || { echo "FATAL: нет свободного loop-устройства"; exit 1; }
     $BB losetup "$LOOP" "$USERDATA" \
         || { echo "FATAL: losetup userdata.img"; exit 1; }
@@ -715,8 +792,41 @@ else
     fi
 fi
 mkdir -p "$ROOTFS/data"
-$BB mount -t ext4 -o rw,noatime "$LOOP" "$ROOTFS/data" \
-    || { echo "FATAL: mount userdata.img -> $ROOTFS/data"; exit 1; }
+if ! $BB mount -t ext4 -o rw,noatime "$LOOP" "$ROOTFS/data"; then
+    echo "FATAL: mount userdata.img -> $ROOTFS/data"; exit 1
+fi
+# ext4 с ошибками (после жёсткого убийства гостя) ядро монтирует read-only,
+# даже если dirty-маркер не успел создаться. Тогда монтируем stage, чиним
+# e2fsck и монтируем образ заново — иначе гостевой /data только для чтения.
+U_OPTS=$($BB awk -v p="$ROOTFS/data" '$2==p {print $4; exit}' /proc/mounts)
+case ",$U_OPTS," in
+    *,ro,*)
+        echo "WARN: userdata смонтирован RO — e2fsck"
+        $BB umount -l "$ROOTFS/data" 2>/dev/null || true
+        $BB losetup -d "$LOOP" 2>/dev/null || true
+        sleep 1
+        $BB mount --bind "$STAGE" "$ROOTFS/data" \
+            || { echo "FATAL: bind stage для e2fsck"; exit 1; }
+        /system/bin/chroot "$ROOTFS" /system/bin/e2fsck -f -p "/data/$UNAME.img"
+        FSCK_RC=$?
+        $BB umount -l "$ROOTFS/data" 2>/dev/null || true
+        if [ "$FSCK_RC" -gt 2 ]; then
+            echo "FATAL: e2fsck не смог исправить userdata (code $FSCK_RC)"
+            exit 1
+        fi
+        echo "e2fsck (RO): OK (code $FSCK_RC)"
+        LOOP=$(alloc_loop)
+        [ -n "$LOOP" ] || { echo "FATAL: нет свободного loop-устройства"; exit 1; }
+        $BB losetup "$LOOP" "$USERDATA" \
+            || { echo "FATAL: losetup userdata.img (после fsck)"; exit 1; }
+        $BB mount -t ext4 -o rw,noatime "$LOOP" "$ROOTFS/data" \
+            || { echo "FATAL: mount userdata.img -> $ROOTFS/data (после fsck)"; exit 1; }
+        U_OPTS=$($BB awk -v p="$ROOTFS/data" '$2==p {print $4; exit}' /proc/mounts)
+        case ",$U_OPTS," in
+            *,ro,*) echo "FATAL: userdata всё ещё RO после e2fsck"; exit 1 ;;
+        esac
+        ;;
+esac
 echo "Guest /data: $LOOP -> $ROOTFS/data (sparse ext4, $USERDATA_BYTES байт)"
 : > "$DIRTY"
 

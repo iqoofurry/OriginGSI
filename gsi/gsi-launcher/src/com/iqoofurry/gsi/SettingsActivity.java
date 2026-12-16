@@ -332,7 +332,7 @@ public class SettingsActivity extends Activity {
             @Override
             public void run() {
                 RootShell.Result r = RootShell.run(
-                        "sh " + Pipeline.STAGE + "/apk_export_logs.sh", 300);
+                        "sh " + Pipeline.STAGE + "/apk_export_logs.sh", 900);
                 String path = "";
                 for (String line : r.all().split("\n")) {
                     if (line.startsWith("EXPORT_OK ")) {

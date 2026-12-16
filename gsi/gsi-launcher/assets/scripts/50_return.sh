@@ -39,27 +39,24 @@ rm -f "$STAGE/data/session_alive" 2>/dev/null
 # эта строка есть у КАЖДОГО host-процесса. В 1.7.3 такой фильтр вернул 965
 # процессов, kill -9 убил host vold, init сработал reboot_on_failure
 # (reason=vold-failed) и устройство перезагрузилось.
-# Точный признак контейнерного mount-namespace: pivot_root в 40_inner.sh
-# оставляет старый root смонтированным в /postinstall. В host-namespace
-# такой точки монтирования нет (20_prepare создаёт только $ROOTFS/postinstall
-# как каталог), поэтому совпасть с host-процессом фильтр не может.
-# is_guest_pid — та же проверка для одиночных PID (keystore2).
-# Проверено на устройстве (unshare+pivot_root dry-run): readlink/stat
-# /proc/<pid>/root в чужом mount-ns ненадёжны (возвращают "/" и не тот dev).
-# Поэтому вторичные признаки — /postinstall и loop-root из $STAGE.
-GUEST_LOOPS=" $($BB losetup -a 2>/dev/null | $BB grep -F "$STAGE/" | $BB cut -d: -f1 | $BB tr '\n' ' ')"
+#
+# ГЛАВНЫЙ признак теперь — device корня процесса: /proc/<pid>/root указывает
+# на корень своего mount-ns, и у гостя он смонтирован с loop-образа, а не с
+# host /. Это переживает любые pivot_root/unshare и не зависит от /postinstall
+# (40_inner.sh делает `umount -l /postinstall`, из-за чего старый фильтр
+# пропускал утёкшие гостевые surfaceflinger/keystore2/wificond: 14.12 после
+# сессии 20:23 они остались живы, гостевой SF держал composer3, и host SF
+# падал с "Can't create AidlComposerClient").
+HOST_ROOT_DEV=$(stat -L -c %d / 2>/dev/null)
 
 is_guest_pid() {
     _p=$1
     case "$_p" in ''|*[!0-9]*) return 1 ;; esac
     [ "$_p" -gt 1 ] || return 1
     [ "$_p" = "$$" ] && return 1
-    $BB grep -q " /postinstall " "/proc/$_p/mountinfo" 2>/dev/null && return 0
-    _src=$($BB awk '$5=="/" {print $10; exit}' "/proc/$_p/mountinfo" 2>/dev/null)
-    case "$GUEST_LOOPS" in
-        *" $_src "*) return 0 ;;
-    esac
-    return 1
+    _rd=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null) || return 1
+    [ "$_rd" = "$HOST_ROOT_DEV" ] && return 1
+    return 0
 }
 
 # Весь вывод — в отдельный persistent-лог: после сброса видно, на каком шаге
@@ -83,6 +80,30 @@ panel_on() {
 }
 
 log "=== RETURN TO ORIGINOS ==="
+
+# restore_prop_orig KEY SUFFIX — вернуть property из $STAGE/data/orig_<SUFFIX>.
+# __UNSET__ и gles означают «удалить»: debug.renderengine.backend=gles валит
+# host SurfaceFlinger (SkiaGLRenderEngine::create SIGABRT), поэтому он не
+# должен пережить сессию ни при каких обстоятельствах.
+restore_prop_orig() {
+    _key=$1
+    _file="$STAGE/data/orig_$2"
+    [ -f "$_file" ] || return 0
+    _val=$(cat "$_file" 2>/dev/null | tr -d '\r\n')
+    case "$_val" in
+        __UNSET__|''|gles|GLES|Gles)
+            if [ -n "$RP" ] && [ -x "$RP" ]; then
+                "$RP" --delete "$_key" 2>/dev/null || true
+            else
+                setprop "$_key" "" 2>/dev/null || true
+            fi
+            echo "prop $_key удалён (был '${_val:-empty}')" ;;
+        *)
+            setprop "$_key" "$_val" 2>/dev/null || true
+            echo "prop $_key восстановлен: $_val" ;;
+    esac
+    rm -f "$_file" 2>/dev/null || true
+}
 
 # 0. Снимаем авто-возврат и его keepalive.
 #    ВАЖНО: busybox sh часто "exec"-ит последнюю команду в `sh -c "...; sh
@@ -164,25 +185,14 @@ done
 # 2. Убиваем гостевые процессы.
 #    ЗАПРЕЩЕНО убивать по имени: vold, apexd, audioserver, cameraserver,
 #    media.player, vendor.* — они общие с host и не были остановлены.
-# Гостевые процессы: один grep по всем mountinfo (быстро, ~1000 файлов).
+# Признак — device /proc/<pid>/root (см. is_guest_pid выше).
 guest_pids() {
-    $BB grep -l " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null \
-        | $BB sed 's#^/proc/##; s#/mountinfo$##'
-}
-# Медленный резерв (на случай, если гость отмонтировал /postinstall):
-# проверяем корень каждого процесса. Запускаем только если контейнер
-# действительно смонтирован — иначе это лишние секунды при пустом возврате.
-guest_pids_slow() {
     for p in /proc/[0-9]*; do
         _g=${p#/proc/}
         is_guest_pid "$_g" && echo "$_g"
     done
 }
 GPIDS=$(guest_pids)
-if [ -z "$GPIDS" ] && { $BB grep -q " $ROOTFS/data " /proc/self/mountinfo 2>/dev/null \
-        || $BB losetup -a 2>/dev/null | $BB grep -qF "$USERDATA"; }; then
-    GPIDS=$(guest_pids_slow)
-fi
 if [ -n "$GPIDS" ]; then
     echo "guest processes: $(echo $GPIDS | wc -w) — останавливаю"
     for gp in $GPIDS; do
@@ -192,6 +202,17 @@ if [ -n "$GPIDS" ]; then
     panel_on
     sleep 2
     panel_on
+    # Второй проход: пока шёл kill, гостевые сервисы могли форкнуть детей
+    # (или init гостя — поднять замену). Без него утечка оставалась жить.
+    GPIDS2=$(guest_pids)
+    if [ -n "$GPIDS2" ]; then
+        echo "guest processes (2-й проход): $(echo $GPIDS2 | wc -w)"
+        for gp in $GPIDS2; do
+            echo "  kill $gp $(tr '\0' ' ' < "/proc/$gp/cmdline" 2>/dev/null | cut -c1-90)"
+        done
+        kill -9 $GPIDS2 2>/dev/null || true
+        sleep 1
+    fi
 else
     echo "Контейнер не активен (гостевых процессов нет) — host не трогаю."
 fi
@@ -219,6 +240,38 @@ if [ -f "$STAGE/data/orig_mainkeys" ]; then
     echo "qemu.hw.mainkeys restored to $(getprop qemu.hw.mainkeys)"
 else
     setprop qemu.hw.mainkeys 1 2>/dev/null || true
+fi
+
+# 2a-0. Props, которые 30_takeover подменял на сессию.
+# renderengine=gles валит host SF (SkiaGLRenderEngine::create SIGABRT) —
+# удаляем ДО ctl.start surfaceflinger (иначе host UI падал с signal 6).
+restore_prop_orig debug.renderengine.backend renderengine
+restore_prop_orig audio.offload.disable audio_offload_disable
+restore_prop_orig audio.deep_buffer.media audio_deep_buffer_media
+restore_prop_orig audio.offload.video audio_offload_video
+# bootanim: гость оставлял service.bootanim.exit=0 — host bootanimation
+# играл бы поверх уже загруженного UI / держал экран.
+setprop service.bootanim.exit 1 2>/dev/null || true
+setprop ctl.stop bootanim 2>/dev/null || true
+for bp in $(pidof bootanimation 2>/dev/null); do kill -9 "$bp" 2>/dev/null || true; done
+
+# 2a-1. Чистый host SurfaceFlinger. Гостевые процессы (включая утёкший SF,
+# державший composer3) уже убиты шагом 2. Host SF тоже перезапускаем: если
+# init считает старый pid живым, новый экземпляр не получит composer3 и
+# упадёт с "Can't create AidlComposerClient" (14.12, 20:37).
+setprop ctl.stop surfaceflinger 2>/dev/null || true
+sleep 1
+for sp in $(pidof surfaceflinger 2>/dev/null); do kill -9 "$sp" 2>/dev/null || true; done
+i=0
+while [ "$i" -lt 10 ]; do
+    [ -z "$(pidof surfaceflinger 2>/dev/null)" ] && break
+    i=$((i + 1))
+    sleep 0.5
+done
+if [ "$(getprop init.svc.vendor.qti.hardware.display.composer 2>/dev/null)" != "running" ]; then
+    echo "composer3 не running — ctl.start"
+    setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
+    sleep 1
 fi
 
 panel_on
@@ -266,10 +319,15 @@ if [ "$WAS_MOUNTED" = "1" ]; then
     # Гостевые логи живут в userdata.img. Сохраняем их в host-контроль
     # $STAGE/data, иначе после umount они станут недоступны.
     for f in zygote_stderr.log sf_stderr.log anim.log wificond.log \
-             app_storage.log boot_failures.log aconfigd.log keystore2.log; do
+             app_storage.log boot_failures.log aconfigd.log keystore2.log \
+             logcat_guest.log logcat_guest.err; do
         [ -f "$ROOTFS/data/$f" ] \
             && cp -f "$ROOTFS/data/$f" "$STAGE/data/$f" 2>/dev/null || true
     done
+    # Dropbox гостя: system_server_crash/app_crash — единственный след
+    # Java-падений. Копируем, пока образ смонтирован.
+    mkdir -p "$STAGE/data/dropbox" 2>/dev/null || true
+    cp -f "$ROOTFS/system/dropbox/"* "$STAGE/data/dropbox/" 2>/dev/null || true
     sync
     i=0
     while [ "$i" -lt 5 ]; do
@@ -324,6 +382,17 @@ echo "netd restarted: pid=$(pidof netd)"
 
 # 4. Стартуем host zygote (SF уже запущен в 2a) и остальные сервисы.
 panel_on
+# SF мог умереть за время keystore/umount/netd: перед zygote он обязан быть
+# жив, иначе system_server упадёт на DisplayEventReceiver (status=-19).
+i=0
+while [ "$i" -lt 15 ]; do
+    pidof surfaceflinger >/dev/null 2>&1 && break
+    setprop ctl.start surfaceflinger 2>/dev/null || true
+    i=$((i + 1))
+    sleep 1
+done
+[ "$(getprop init.svc.surfaceflinger 2>/dev/null)" = "running" ] \
+    || echo "WARN: init.svc.surfaceflinger=$(getprop init.svc.surfaceflinger 2>/dev/null)"
 setprop ctl.start zygote 2>/dev/null || echo "!!! ctl.start zygote: отказ"
 sleep 2
 setprop ctl.start cameraserver 2>/dev/null || echo "!!! ctl.start cameraserver: отказ"
@@ -333,7 +402,7 @@ setprop ctl.start vendor.sensors-hal-multihal 2>/dev/null || true
 
 # 5. Ждём host system_server. Панель всё это время держим включённой.
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 60 ]; do
     panel_on
     pidof system_server >/dev/null 2>&1 && break
     i=$((i + 1))
@@ -341,15 +410,20 @@ while [ "$i" -lt 20 ]; do
 done
 echo "host UI: system_server=$(pidof system_server 2>/dev/null) zygote=$(pidof zygote64 2>/dev/null) sf=$(pidof surfaceflinger 2>/dev/null)"
 
-# 5a. Если SF/zygote не поднялись — один повтор ctl.start (иногда init
-#     пропускает первый запрос после смены SELinux).
+# 5a. Если SS не поднялся — повтор ctl.start; если zygote жив, но SS так и
+#     не форкнулся, один restart zygote (залипший zygote сам не выйдет).
 if ! pidof surfaceflinger >/dev/null 2>&1 || ! pidof system_server >/dev/null 2>&1; then
     echo "host UI не поднялся — повторный ctl.start"
     setprop ctl.start surfaceflinger 2>/dev/null || true
     sleep 2
-    setprop ctl.start zygote 2>/dev/null || true
+    if ! pidof system_server >/dev/null 2>&1 && pidof zygote64 >/dev/null 2>&1; then
+        echo "zygote жив, SS нет — ctl.restart zygote"
+        setprop ctl.restart zygote 2>/dev/null || true
+    else
+        setprop ctl.start zygote 2>/dev/null || true
+    fi
     i=0
-    while [ "$i" -lt 15 ]; do
+    while [ "$i" -lt 45 ]; do
         panel_on
         pidof system_server >/dev/null 2>&1 && break
         i=$((i + 1))

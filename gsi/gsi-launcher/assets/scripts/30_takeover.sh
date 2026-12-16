@@ -30,6 +30,11 @@ ZYGOTE_EXEC="$PATCH_DIR/zygote_exec"
 export ACTIVE PROFILE PATCH_DIR IMAGE ZYGOTE_EXEC
 BB=$(which busybox 2>/dev/null || echo "/data/adb/ksu/bin/busybox")
 [ -x "$BB" ] || BB=$(find /data/adb /system -name busybox -type f 2>/dev/null | head -n 1)
+# setsid нужен всем фоновым сторожам/keeper'ам: без него они умирают вместе с
+# adb-сессией. Определяем ДО всех запусков (блок гашения host UI переехал
+# ближе к запуску контейнера).
+SETSID=""
+$BB setsid true 2>/dev/null && SETSID="$BB setsid"
 RP=$(which resetprop 2>/dev/null)
 [ -x "$RP" ] || for c in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop; do
     [ -x "$c" ] && RP="$c" && break
@@ -252,7 +257,25 @@ set_prop persist.sys.disable_rescue true
 set_prop sys.rescue_boot_count 0
 # RenderEngine: до старта guest surfaceflinger. Skia-бэкенд падает
 # (SkiaGLRenderEngine::create SIGABRT) — форсим GLES и логируем причину.
+# Оригинал сохраняем: host SF работает на Skia, и оставленный gles убивает
+# его (SIGABRT) — 50_return обязан вернуть значение ДО ctl.start surfaceflinger.
+if [ ! -f "$STAGE/data/orig_renderengine" ]; then
+    _re=$(getprop debug.renderengine.backend 2>/dev/null | tr -d '\r\n')
+    case "$_re" in
+        ''|gles|GLES|Gles) echo "__UNSET__" > "$STAGE/data/orig_renderengine" ;;
+        *) printf '%s\n' "$_re" > "$STAGE/data/orig_renderengine" ;;
+    esac
+fi
 set_prop debug.renderengine.backend gles
+for _ap in audio_offload_disable:audio.offload.disable \
+           audio_deep_buffer_media:audio.deep_buffer.media \
+           audio_offload_video:audio.offload.video; do
+    _file=${_ap%%:*}; _key=${_ap#*:}
+    [ -f "$STAGE/data/orig_$_file" ] && continue
+    _v=$(getprop "$_key" 2>/dev/null | tr -d '\r\n')
+    [ -n "$_v" ] && printf '%s\n' "$_v" > "$STAGE/data/orig_$_file" \
+        || echo "__UNSET__" > "$STAGE/data/orig_$_file"
+done
 set_prop audio.offload.disable 1
 set_prop audio.deep_buffer.media false
 set_prop audio.offload.video false
@@ -366,51 +389,43 @@ TL
     exit 0
 fi
 
-# --- [2/3] Stop host UI --------------------------------------------------------
-# [БЕЗОПАСНО для данных] Убиваются только UI-процессы host (zygote/SF).
-# НЕ ТРОГАЕМ: audioserver, vold, apexd, vendor HALs, RIL —
-# гость живёт с ними через общий binder.
-# ИСКЛЮЧЕНИЕ: cameraserver гасим (см. ниже) — без camera-provider он
-# отдаёт NPE на ICameraService.addListener и роняет guest system_server.
-echo "=== [2/3] Stopping host UI processes ==="
-# --- vivo_daemon: не даём взвести PMIC-watchdog ------------------------------
-# Причина вылетов (12.12): как только host system_server пропадает (мы его
-# штатно гасим ради гостя), vivo_daemon через несколько минут запускает
-# `sh`, который делает `vivo_wdt_monitor_start:0x03|300` и
-# `pmic_wdt_pet_timer_start:120/100/3`. Через ~350-360 с устройство
-# сбрасывается. init успевает вызвать `vivo_wdt_monitor_stop`, но таймер
-# всё равно стреляет (проверено три раза: 14:54, 15:49, 16:22).
-# SIGSTOP (а не kill) — init не перезапускает живой процесс. 50_return.sh
-# делает SIGCONT. Проверено 12.12: с остановленным vivo_daemon взводов
-# watchdog нет вообще, сессия живёт >10 мин.
-VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
-if [ -n "$VD" ]; then
-    echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
-    kill -STOP "$VD" 2>/dev/null \
-        && echo "vivo_daemon остановлен (SIGSTOP pid=$VD): PMIC-watchdog не взводится"
-fi
-# Остатки suppressor из прошлой сессии (новый — файл suppressor.sh,
-# старый — инлайновый while-цикл).
-pkill -9 -f "[s]uppressor.sh" 2>/dev/null || true
-pkill -9 -f "while true; do \[ \"\\\$(getprop init.svc.zygote)" 2>/dev/null || true
-setprop ctl.stop zygote 2>/dev/null || true
-setprop ctl.stop zygote_secondary 2>/dev/null || true
-setprop ctl.stop surfaceflinger 2>/dev/null || true
-kill -9 $(pidof surfaceflinger) 2>/dev/null || true
-kill -9 $(pidof bootanimation) 2>/dev/null || true
-
-# bootanim: гость читает ГЛОБАЛЬНОЕ свойство service.bootanim.exit (0 = играть).
-# Ставим его здесь, ДО pivot. Если init отреагирует и поднимет host bootanim —
-# сразу гасим, иначе гость останется без анимации (host SF всё равно остановлен).
-setprop service.bootanim.exit 0 2>/dev/null || true
-sleep 1
-setprop ctl.stop bootanim 2>/dev/null || true
-kill -9 $(pidof bootanimation) 2>/dev/null || true
-kill -9 $(pidof app_process64) 2>/dev/null || true
-kill -9 $(pidof zygote_exec) 2>/dev/null || true
-kill -9 $(pidof zygote64) 2>/dev/null || true
-kill -9 $(pidof system_server) 2>/dev/null || true
-sleep 1
+# --- [1.5/3] Host boot settle ------------------------------------------------
+# Диагноз 14.12 (прогон supp3): 50_return предыдущей сессии поднял host
+# zygote, а тест сразу стартовал гостя. Пока гость грузился, host SS
+# завершал свою загрузку: init проигрывал boot-completed действия
+# (zram/boottime/service boot), host zygote гиб по таймеру, а следом
+# userspace-reboot выкосил и гостя. Ждём, пока host SS проживёт >=30 с.
+# Если хост ещё не загружен — 120 с максимум, потом идём дальше.
+echo "=== [1.5/3] Host boot settle ==="
+HOST_ROOT_DEV=$(stat -L -c %d / 2>/dev/null)
+_wait=0; _prev=""; _stable=0; _hp=""; _age=0
+while [ "$_wait" -lt 120 ]; do
+    _hp=$(pidof system_server 2>/dev/null | awk '{print $1}')
+    _age=0; _host_ok=0
+    if [ -n "$_hp" ] && [ -d "/proc/$_hp" ]; then
+        _rd=$(stat -L -c %d "/proc/$_hp/root" 2>/dev/null)
+        _up=$(awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null)
+        _su=$(getprop sys.system_server.start_uptime 2>/dev/null | tr -d '\r\n')
+        case "$_su" in
+            ''|*[!0-9]*) _age=0 ;;
+            *) [ -n "$_up" ] && _age=$((_up - _su)) ;;
+        esac
+        if [ "$_rd" = "$HOST_ROOT_DEV" ] && [ "$_age" -ge 30000 ] \
+           && [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+            _host_ok=1
+        fi
+    fi
+    if [ "$_host_ok" = 1 ]; then
+        if [ "$_hp" = "$_prev" ]; then _stable=$((_stable + 1)); else _stable=0; fi
+        _prev="$_hp"
+        [ "$_stable" -ge 8 ] && break
+    else
+        _stable=0; _prev=""
+    fi
+    _wait=$((_wait + 1))
+    sleep 1
+done
+echo "host settle: system_server=${_hp:-none} age=${_age}ms stable=${_stable}s wait=${_wait}s"
 
 # --- keystore2: host-экземпляр -> гостевой ----------------------------------
 # Гость создаёт СВОЙ synthetic password и ключ-протектор в
@@ -421,19 +436,31 @@ sleep 1
 : > "$STAGE/data/keystore_host_stopped"
 setprop ctl.stop keystore2 2>/dev/null || true
 sleep 1
-kill -9 $(pidof keystore2) 2>/dev/null || true
 # ВАЖНО: именно `service check`, а не `service list`. После смерти
 # system_server `service list` пытается достучаться до каждого сервиса
 # (interfaceDescriptor) и навсегда зависает на мёртвых binder'ах.
 # `service check` делает один запрос к servicemanager и не трогает сервисы.
+# 14.12: одного kill -9 не хватало — host keystore2 иногда оставался жив
+# (или init успевал перезапустить), и его android.security.* висели в
+# servicemanager. Гасим в цикле, пока не исчезнут и процесс, и сервис.
 i=0
 while [ "$i" -lt 40 ]; do
-    service check android.security.maintenance >/dev/null 2>&1 || break
+    _kp=$(pidof keystore2 2>/dev/null)
+    if [ -n "$_kp" ]; then
+        # Гостя ещё нет, поэтому это гарантированно host-процесс(ы).
+        kill -9 $_kp 2>/dev/null || true
+    fi
+    if [ -z "$_kp" ] && ! service check android.security.maintenance >/dev/null 2>&1; then
+        break
+    fi
+    # Повторный ctl.stop: если init успел поднять сервис заново до
+    # обработки первого stop, второй stop его всё равно остановит.
+    [ $((i % 4)) -eq 0 ] && setprop ctl.stop keystore2 2>/dev/null || true
     i=$((i + 1))
     sleep 0.25
 done
 if service check android.security.maintenance >/dev/null 2>&1; then
-    echo "WARN: host keystore2 всё ещё в servicemanager (гость перезапишет сервис)"
+    echo "WARN: host keystore2 всё ещё в servicemanager (pid=$(pidof keystore2 2>/dev/null) svc=$(getprop init.svc.keystore2 2>/dev/null)) — гость перезапишет сервис"
 else
     echo "host keystore2 остановлен (имена android.security.* свободны)"
 fi
@@ -529,74 +556,8 @@ pkill -9 -f "getevent -l" 2>/dev/null || true
 pkill -9 -f "[u]sb_keeper_run.sh" 2>/dev/null || true
 pkill -9 -f "[t]ouch_keeper_run.sh" 2>/dev/null || true
 
-# Suppressor: гасим host zygote/SF, пока жив гостевой system_server.
-# Раньше это был однострочник в sh -c, и его нельзя было найти ни по pid-файлу
-# (pid принадлежал setsid-обёртке), ни по cmdline: pkill-шаблон в 50_return
-# содержал экранирование, которого в реальном cmdline нет. В итоге после
-# падения сессии suppressor продолжал жить и заново гасил host zygote/SF —
-# устройство висело с чёрным экраном до сброса по watchdog.
-# Теперь это отдельный файл: он сам выходит, когда гостя нет (нет
-# /postinstall-mount-namespace), а 50_return убивает его по pid-файлу.
-SUPP="$STAGE/data/suppressor.sh"
-cat > "$SUPP" <<'SUPPRESSOR'
-#!/system/bin/sh
-STAGE="/data/local/tmp/z9_stage"
-ALIVE="$STAGE/data/session_alive"
-GREP=/system/bin/grep
-# Свой PID пишем сами: при запуске через setsid $! — это PID обёртки,
-# а не цикла, и 50_return по такому pid-файлу никого не находил.
-echo $$ > "$STAGE/data/suppressor.pid" 2>/dev/null
-# Гасим host UI СРАЗУ, не дожидаясь /postinstall.
-# Раньше здесь был цикл ожидания контейнера: до 120 с watchdog не трогал
-# host zygote/SF, и init успевал перезапустить их 2-3 раза. Каждый такой
-# перезапуск system_server заставляет vivo_daemon взвести PMIC-watchdog
-# (wdog: vivo_wdt_monitor_start:0x03|300), а в сессии suspend заблокирован
-# и петтинга нет -> сброс через ~6 минут (PMIC_WATCHDOG_S2, 12.12).
-# Сессия уже стартовала, host UI всё равно должен быть погашен (это делает
-# и [2/3] выше), так что держим его выключенным с первой секунды.
-i=0
-while [ "$i" -lt 180 ]; do
-    [ -f "$ALIVE" ] || exit 0
-    $GREP -ql " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null && break
-    [ "$(getprop init.svc.zygote)" = running ] && setprop ctl.stop zygote
-    [ "$(getprop init.svc.zygote_secondary)" = running ] && setprop ctl.stop zygote_secondary
-    [ "$(getprop init.svc.surfaceflinger)" = running ] && setprop ctl.stop surfaceflinger
-    VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
-    if [ -n "$VD" ]; then
-        echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
-        kill -STOP "$VD" 2>/dev/null
-    fi
-    sleep 1
-    i=$((i + 1))
-done
-n=0
-while :; do
-    # Маркер снимается 50_return.sh в самом начале возврата — выходим сразу,
-    # чтобы не гасить host UI, который он поднимает.
-    [ -f "$ALIVE" ] || exit 0
-    # Раз в 10 с проверяем сам контейнер: если гостевой mount-ns исчез,
-    # suppress больше не нужен.
-    n=$((n + 1))
-    if [ "$n" -ge 10 ]; then
-        n=0
-        $GREP -ql " /postinstall " /proc/[0-9]*/mountinfo 2>/dev/null || exit 0
-        # vivo_daemon мог перезапуститься — снова SIGSTOP.
-        VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
-        if [ -n "$VD" ]; then
-            echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
-            kill -STOP "$VD" 2>/dev/null
-        fi
-    fi
-    [ "$(getprop init.svc.zygote)" = running ] && setprop ctl.stop zygote
-    [ "$(getprop init.svc.zygote_secondary)" = running ] && setprop ctl.stop zygote_secondary
-    [ "$(getprop init.svc.surfaceflinger)" = running ] && setprop ctl.stop surfaceflinger
-    sleep 1
-done
-SUPPRESSOR
-chmod 755 "$SUPP" 2>/dev/null || true
-: > "$STAGE/data/session_alive"
-rm -f "$STAGE/data/suppressor.pid"
-$SETSID $BB sh "$SUPP" </dev/null >/dev/null 2>&1 &
+# (Suppressor создаётся и запускается выше — сразу после гашения host UI,
+#  см. блок "Host UI suppressor".)
 
 # --- PMIC-watchdog guard ----------------------------------------------------
 # Причина взвода — vivo_daemon (HangVivo), а не gh-watchdog: он видит
@@ -684,6 +645,14 @@ $SETSID $BB sh -c "cat /dev/kmsg > '$STAGE/data/kmsg.log' 2>/dev/null" </dev/nul
 # после сброса/зависания увидеть, например, "WATCHDOG KILLING SYSTEM PROCESS"
 # и на чём именно висел гость (kmsg этого не показывает).
 # Держим 2 часа (было 30 мин — не хватало на длинную сессию), 4 файла по 4 МБ.
+# ВАЖНО: прошлые сессии оставляли ЖИВЫЕ logcat-писатели (по одному на
+# сессию). Они писали в тот же файл со своими fd/позициями и после ротации
+# держали старые inode, из-за чего свежие (гостевые) строки не попадали в
+# logcat.log. Гасим всех старых писателей перед стартом нового.
+pkill -9 -f "[l]ogcat -b all -v threadtime -r 4096 -n 4 -f" 2>/dev/null || true
+pkill -9 -f "[t]imeout 7200 logcat -b all" 2>/dev/null || true
+pkill -9 -f "[l]ogcat -b all" 2>/dev/null || true
+sleep 0.5
 $SETSID $BB sh -c "timeout 7200 logcat -b all -v threadtime -r 4096 -n 4 -f '$STAGE/data/logcat.log'" </dev/null >/dev/null 2>&1 &
 
 # --- Снимки состояния на 20-й и 60-й секунде ------------------------------------
@@ -733,6 +702,197 @@ chmod 755 "$STAGE/data/diag.sh"
 $SETSID $BB sh -c "sleep 20; sh '$STAGE/data/diag.sh' > '$STAGE/data/diag_20s.log' 2>&1; \
     sleep 40; sh '$STAGE/data/diag.sh' > '$STAGE/data/diag_60s.log' 2>&1" </dev/null >/dev/null 2>&1 &
 
+# --- [2/3] Stop host UI --------------------------------------------------------
+# [БЕЗОПАСНО для данных] Убиваются только UI-процессы host (zygote/SF).
+# НЕ ТРОГАЕМ: audioserver, vold, apexd, vendor HALs, RIL —
+# гость живёт с ними через общий binder.
+# ИСКЛЮЧЕНИЕ: cameraserver гасим (см. ниже) — без camera-provider он
+# отдаёт NPE на ICameraService.addListener и роняет guest system_server.
+echo "=== [2/3] Stopping host UI processes ==="
+# --- vivo_daemon: не даём взвести PMIC-watchdog ------------------------------
+# Причина вылетов (12.12): как только host system_server пропадает (мы его
+# штатно гасим ради гостя), vivo_daemon через несколько минут запускает
+# `sh`, который делает `vivo_wdt_monitor_start:0x03|300` и
+# `pmic_wdt_pet_timer_start:120/100/3`. Через ~350-360 с устройство
+# сбрасывается. init успевает вызвать `vivo_wdt_monitor_stop`, но таймер
+# всё равно стреляет (проверено три раза: 14:54, 15:49, 16:22).
+# SIGSTOP (а не kill) — init не перезапускает живой процесс. 50_return.sh
+# делает SIGCONT. Проверено 12.12: с остановленным vivo_daemon взводов
+# watchdog нет вообще, сессия живёт >10 мин.
+VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
+if [ -n "$VD" ]; then
+    echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
+    kill -STOP "$VD" 2>/dev/null \
+        && echo "vivo_daemon остановлен (SIGSTOP pid=$VD): PMIC-watchdog не взводится"
+fi
+# Остатки suppressor из прошлой сессии (новый — файл suppressor.sh,
+# старый — инлайновый while-цикл).
+pkill -9 -f "[s]uppressor.sh" 2>/dev/null || true
+pkill -9 -f "while true; do \[ \"\\\$(getprop init.svc.zygote)" 2>/dev/null || true
+# Останавливаем host UI ТОЛЬКО штатно, через init (ctl.stop), и ждём, пока
+# init признает сервисы остановленными. Причина (прогон 21:46-21:49):
+# kill -9 ЖИВОГО critical-сервиса init считает крэшем. Четыре таких крэша
+# за 240 с -> init делает userspace-reboot: гасит экран и убивает ВСЕ
+# процессы, включая только что поднятого гостя (у нас гость дожил до
+# system_server и был выкошен ровно на 2.5-й минуте). Чистый ctl.stop
+# крэшем не считается, счётчик init не растёт и ребута нет.
+setprop ctl.stop zygote 2>/dev/null || true
+setprop ctl.stop zygote_secondary 2>/dev/null || true
+setprop ctl.stop surfaceflinger 2>/dev/null || true
+_i=0
+while [ "$_i" -lt 60 ]; do
+    [ "$(getprop init.svc.zygote)" = stopped ] \
+        && [ "$(getprop init.svc.zygote_secondary)" = stopped ] \
+        && [ "$(getprop init.svc.surfaceflinger)" = stopped ] && break
+    sleep 0.25
+    _i=$((_i + 1))
+done
+echo "host UI stopped: zygote=$(getprop init.svc.zygote) zygote_secondary=$(getprop init.svc.zygote_secondary) surfaceflinger=$(getprop init.svc.surfaceflinger)"
+# Добиваем только то, что init УЖЕ считает остановленным (иначе это крэш).
+[ "$(getprop init.svc.surfaceflinger)" = stopped ] \
+    && kill -9 $(pidof surfaceflinger) 2>/dev/null || true
+[ "$(getprop init.svc.zygote)" = stopped ] \
+    && kill -9 $(pidof zygote64) 2>/dev/null || true
+[ "$(getprop init.svc.zygote_secondary)" = stopped ] \
+    && kill -9 $(pidof zygote32) $(pidof app_process32) 2>/dev/null || true
+kill -9 $(pidof bootanimation) 2>/dev/null || true
+
+# bootanim: гость читает ГЛОБАЛЬНОЕ свойство service.bootanim.exit (0 = играть).
+# Ставим его здесь, ДО pivot. Если init отреагирует и поднимет host bootanim —
+# сразу гасим, иначе гость останется без анимации (host SF всё равно остановлен).
+setprop service.bootanim.exit 0 2>/dev/null || true
+sleep 1
+setprop ctl.stop bootanim 2>/dev/null || true
+kill -9 $(pidof bootanimation) 2>/dev/null || true
+# app_process64 НЕ убиваем: это имя host-зиготы до переименования в zygote64;
+# kill -9 живой critical-зиготы = крэш = userspace-reboot.
+kill -9 $(pidof zygote_exec) 2>/dev/null || true
+# system_server — не init-сервис: его смерть не считается крэшем critical-
+# сервиса. Но если он ещё жив, пока жив host zygote, init может успеть
+# перезапустить SS — добиваем.
+[ "$(getprop init.svc.zygote)" = stopped ] \
+    && kill -9 $(pidof system_server) 2>/dev/null || true
+sleep 1
+
+# --- Host UI suppressor (стартует СРАЗУ, до долгих ожиданий) -----------------
+# Диагноз 14.12 (прогон 21:08): после гашения host UI init через несколько
+# секунд сам поднимал host zygote + system_server. Новый SS вис на 60 с в
+# DisplayManagerService (host SF погашен) -> Watchdog "*** GOODBYE!" ->
+# vivo-init через 1.2 с убивал ВСЕ сервисы (sysrq wml + SIGKILL), включая
+# только что запущенный гостевой zygote (status 137). Именно поэтому гость
+# "включался на 3 секунды".
+#
+# Старый suppressor не спасал по двум причинам:
+#   1) запускался на ~40 с позже гашения UI (после ожиданий keystore/netd);
+#   2) выходил, когда 40_inner делал umount -l /postinstall (через ~10 с
+#      после старта гостя), после чего host UI снова поднимался.
+# Теперь: старт сразу; жизнь по маркеру session_alive (его снимает
+# 50_return); host-процессы отличаем от гостевых по device /proc/PID/root.
+SETSID=""
+$BB setsid true 2>/dev/null && SETSID="$BB setsid"
+SUPP="$STAGE/data/suppressor.sh"
+cat > "$SUPP" <<'SUPPRESSOR'
+#!/system/bin/sh
+STAGE="/data/local/tmp/z9_stage"
+ALIVE="$STAGE/data/session_alive"
+LOG="$STAGE/data/suppressor.log"
+HOSTDEV=$(stat -L -c %d / 2>/dev/null)
+echo $$ > "$STAGE/data/suppressor.pid" 2>/dev/null
+: > "$LOG" 2>/dev/null
+log() { echo "$(date +%H:%M:%S) $*" >> "$LOG" 2>/dev/null; }
+
+host_kill() {
+    # kill -9 только для сервисов, которые init УЖЕ считает остановленными.
+    # Иначе init расценивает смерть как крэш critical-сервиса; 4 крэша за
+    # 240 с -> userspace-reboot, который убивает гостя (прогон 21:46-21:49).
+    # Пары: сервис init -> имя процесса.
+    _pairs="surfaceflinger:surfaceflinger zygote:zygote64 zygote_secondary:zygote32"
+    for _pair in $_pairs; do
+        _svc=${_pair%%:*}
+        _pn=${_pair##*:}
+        [ "$(getprop "init.svc.$_svc")" = stopped ] || continue
+        for _p in $(pidof "$_pn" 2>/dev/null); do
+            [ -d "/proc/$_p" ] || continue
+            _d=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null)
+            [ "$_d" = "$HOSTDEV" ] || continue
+            kill -9 "$_p" 2>/dev/null && log "kill $_pn $_p"
+        done
+    done
+    # system_server — не init-сервис, его можно гасить, пока host zygote
+    # остановлен (иначе init успеет поднять SS на живом zygote).
+    if [ "$(getprop init.svc.zygote)" = stopped ]; then
+        for _p in $(pidof system_server 2>/dev/null); do
+            [ -d "/proc/$_p" ] || continue
+            _d=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null)
+            [ "$_d" = "$HOSTDEV" ] || continue
+            kill -9 "$_p" 2>/dev/null && log "kill system_server $_p"
+        done
+    fi
+    # bootanim не critical — гасим безусловно (host — по root dev).
+    for _p in $(pidof bootanimation 2>/dev/null); do
+        _d=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null)
+        [ "$_d" = "$HOSTDEV" ] || continue
+        kill -9 "$_p" 2>/dev/null && log "kill bootanimation $_p"
+    done
+}
+
+guest_alive() {
+    # Быстрая проверка: только процессы-маркеры гостя, stat их root.
+    # Раньше здесь был обход /proc/[0-9]* (300+ stat'ов) — цикл занимал
+    # 15-20 с, suppressor не успевал гасить перезапущенный host system_server,
+    # тот успевал повиснуть без SF и через 60 с Watchdog выносил всё.
+    for _n in keystore2 surfaceflinger system_server zygote64 zygote32 bootanimation; do
+        for _p in $(pidof "$_n" 2>/dev/null); do
+            _d=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null) || continue
+            [ -n "$_d" ] && [ "$_d" != "$HOSTDEV" ] && return 0
+        done
+    done
+    return 1
+}
+
+stop_host_ui() {
+    [ "$(getprop init.svc.zygote)" != stopped ] \
+        && setprop ctl.stop zygote 2>/dev/null && log "ctl.stop zygote"
+    [ "$(getprop init.svc.zygote_secondary)" != stopped ] \
+        && setprop ctl.stop zygote_secondary 2>/dev/null
+    [ "$(getprop init.svc.surfaceflinger)" != stopped ] \
+        && setprop ctl.stop surfaceflinger 2>/dev/null && log "ctl.stop surfaceflinger"
+    host_kill
+    VD=$(pidof vivo_daemon 2>/dev/null | awk '{print $1}')
+    if [ -n "$VD" ]; then
+        echo "$VD" > "$STAGE/data/vivo_daemon_stopped.pid" 2>/dev/null
+        kill -STOP "$VD" 2>/dev/null
+    fi
+}
+
+# Ждём появления гостя (его root dev отличается от host). Пока гость не
+# стартовал — держим host UI погашенным; максимум 240 с (иначе выходим).
+i=0
+while [ "$i" -lt 240 ]; do
+    [ -f "$ALIVE" ] || exit 0
+    stop_host_ui
+    guest_alive && break
+    sleep 1
+    i=$((i + 1))
+done
+gone=0
+while :; do
+    [ -f "$ALIVE" ] || exit 0
+    stop_host_ui
+    if guest_alive; then
+        gone=0
+    else
+        gone=$((gone + 1))
+        [ "$gone" -ge 120 ] && { log "guest отсутствует 120 с — выход"; exit 0; }
+    fi
+    sleep 1
+done
+SUPPRESSOR
+chmod 755 "$SUPP" 2>/dev/null || true
+: > "$STAGE/data/session_alive"
+rm -f "$STAGE/data/suppressor.pid"
+$SETSID $BB sh "$SUPP" </dev/null >/dev/null 2>&1 &
+
 # --- [3/3] Launch container ------------------------------------------------------
 echo "=== [3/3] Launching container inner ==="
 cp -f "$STAGE/40_inner.sh" "$STAGE/data/master_inner.sh"
@@ -752,8 +912,17 @@ if [ -s "$PATCH_DIR/guest_sdk" ]; then
         "$BB" unshare -m "$BB" sh "$STAGE/data/master_inner.sh"
         result=$?
         if [ ! -f "$STAGE/data/session_end" ]; then
-            echo "Guest Zygote exited (status $result)"
+            echo "Guest Zygote exited (status $result) pid=$(cat "$ROOTFS/data/zygote_launcher.pid" 2>/dev/null)"
             echo "guest zygote exited ($result)" > "$STAGE/data/session_reason"
+            # [ДИАГНОСТИКА] logcat-читатели с -f/pipe после dumpAndBlock
+            # перестают получать новые записи. Свежий `logcat -d` сразу после
+            # смерти контейнера забирает хвост из ring buffer logd (включая
+            # FATAL EXCEPTION zygote/system_server) до того, как его перезапишут.
+            timeout 10 /system/bin/logcat -b all -d -v threadtime -t 30000 \
+                > "$STAGE/data/logcat_exit.log" 2>&1 || true
+            timeout 5 /system/bin/logcat -b crash -d -v threadtime \
+                > "$STAGE/data/logcat_exit_crash.log" 2>&1 || true
+            dmesg 2>/dev/null | tail -n 120 > "$STAGE/data/dmesg_guest_exit.log" 2>/dev/null || true
             sh "$STAGE/50_return.sh"
         fi
     ) </dev/null >"$STAGE/data/takeover.log" 2>&1 &

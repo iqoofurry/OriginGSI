@@ -23,6 +23,13 @@ if ! $BB pivot_root . postinstall; then
     exit 1
 fi
 
+# 50_return должен убивать ЛЮБОЙ процесс контейнера. Раньше признаком был
+# /postinstall, но ниже он лениво размонтируется, и утёкший гостевой
+# surfaceflinger (20:38) остался жив, удерживая composer3 -> host SF падал
+# с "Can't create AidlComposerClient". Теперь возврат определяет гостя по
+# device /proc/<pid>/root; этот файл оставляем для диагностики.
+readlink /proc/self/ns/mnt > /data/guest_mntns 2>/dev/null || true
+
 $BB mount -t proc proc /proc 2>/dev/null || true
 export PATH=/system/bin:/system/xbin
 # После pivot старый $BB (/data/adb/...) не существует — перевычисляем.
@@ -49,7 +56,10 @@ if [ -s /data/origing-si/guest_sdk ]; then
         END { exit !private_tmpfs }
     ' /proc/self/mountinfo || { echo "FATAL: tmpfs гостевых сокетов не подтверждён"; exit 1; }
 
-    for s in logdw logd property_service netd mdns lmkd; do
+    # Как в проверенном профиле skb8/OriginGSI: гость читает приватный
+    # снимок property-area из 20_prepare.sh, а запись идёт через host
+    # property_service (иначе Android 17 system_server падает на setprop).
+    for s in logdw logd logdr property_service netd mdns lmkd; do
         [ -S "/postinstall/dev/socket/$s" ] || continue
         : > "/dev/socket/$s"
         $BB mount --bind "/postinstall/dev/socket/$s" "/dev/socket/$s" || exit 1
@@ -312,6 +322,29 @@ if ! service check android.security.maintenance >/dev/null 2>&1; then
 fi
 
 echo "[Pivoted Root] Starting LineageOS SurfaceFlinger..."
+# Перед стартом гостевого SF убеждаемся, что host surfaceflinger ОКОНЧАТЕЛЬНО
+# исчез. Иначе init (critical-сервис) успевает перезапустить host SF: он
+# захватывает composer3 и регистрирует SurfaceFlingerAIDL, 40_inner видит
+# "зарегистрирован", а через секунду host SF гасится — гость остаётся без SF
+# и system_server 60 с ждёт SurfaceFlingerAIDL (прогон 21:47:06).
+GD=$(stat -L -c %d / 2>/dev/null)
+_i=0
+while [ "$_i" -lt 40 ]; do
+    _hostsf=""
+    for _p in $(pidof surfaceflinger 2>/dev/null); do
+        _d=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null)
+        [ -n "$_d" ] && [ "$_d" != "$GD" ] && _hostsf="$_hostsf $_p"
+    done
+    [ -z "$_hostsf" ] && break
+    echo "[Pivoted Root] ждём исчезновения host SF:$_hostsf"
+    sleep 0.5
+    _i=$((_i + 1))
+done
+if [ -n "$_hostsf" ]; then
+    echo "[Pivoted Root] !!! host SF не исчез ($_hostsf) — гость может не получить composer3"
+    for _p in $_hostsf; do kill -9 "$_p" 2>/dev/null; done
+    sleep 1
+fi
 # debug.renderengine.backend задан в 30_takeover.sh до старта. Skia-бэкенд
 # падает на этом устройстве в SkiaGLRenderEngine::create — лог_stderr ведём
 # в файл, чтобы 60_logs.sh мог показать причину abort-а.
@@ -344,6 +377,14 @@ if pidof surfaceflinger >/dev/null 2>&1; then
     done
     if service check SurfaceFlingerAIDL >/dev/null 2>&1; then
         echo "[Pivoted Root] SurfaceFlingerAIDL зарегистрирован (${i} тиков ожидания)"
+        # Регистрация могла остаться от host SF — проверяем, что владелец
+        # сервиса наш (root dev == гость).
+        _ours=0
+        for _p in $(pidof surfaceflinger 2>/dev/null); do
+            _d=$(stat -L -c %d "/proc/$_p/root" 2>/dev/null)
+            [ "$_d" = "$GD" ] && _ours=1
+        done
+        [ "$_ours" = 1 ] || echo "[Pivoted Root] !!! SurfaceFlingerAIDL есть, но гостевого SF нет — регистрация чужая"
     else
         echo "[Pivoted Root] !!! SurfaceFlingerAIDL не появился: SF pid=$(pidof surfaceflinger 2>/dev/null)"
         tail -n 25 /data/sf_stderr.log 2>/dev/null
@@ -385,14 +426,23 @@ echo "[Pivoted Root] Cleaning stale zygote sockets..."
 rm -f /dev/socket/zygote /dev/socket/usap_pool_primary 2>/dev/null || true
 
 echo "[Pivoted Root] Launching guest Zygote & SystemServer via zygote_exec..."
+# Гостевой logcat в гостевой /data: host logd принимает записи гостя через
+# bind /dev/socket/logdw, но в host-лог они попадают с host-pid, а на 20:54
+# вообще не попали. Свой файл нужен, чтобы увидеть причину смерти SS.
+# stderr в файл: если logd/logdr не проброшен, logcat молча падал и
+# /data/logcat_guest.log оставался пустым (не видно причину).
+/system/bin/logcat -b all -v threadtime -r 4096 -n 4 -f /data/logcat_guest.log \
+    </dev/null >/data/logcat_guest.err 2>&1 &
 # На хосте shell/su/vivo-сервисы держат открытыми /dev/symphony-* и прочие
 # fd. Zygote отказывается форкать system_server с посторонними fd
 # ("JNI FatalError: Not allowlisted (10): /dev/symphony-app-cmd"), поэтому
 # перед exec закрываем всё, что унаследовали сверх stdin/stdout/stderr.
 # Закрытие делаем в busybox ash: mksh падает на `exec N>&-` для незанятого fd.
 if [ -s /data/origing-si/guest_sdk ]; then
-    exec "$BB" ash -c 'i=3; while [ "$i" -le 255 ]; do eval "exec $i>&-"; i=$((i+1)); done
+    exec "$BB" ash -c 'echo $$ > /data/zygote_launcher.pid
+i=3; while [ "$i" -le 255 ]; do eval "exec $i>&-"; i=$((i+1)); done
 exec /system/bin/sh /data/origing-si/guest_classpath.sh "$(cat /data/origing-si/guest_sdk)" /data/zygote_exec'
 fi
-exec "$BB" ash -c 'i=3; while [ "$i" -le 255 ]; do eval "exec $i>&-"; i=$((i+1)); done
+exec "$BB" ash -c 'echo $$ > /data/zygote_launcher.pid
+i=3; while [ "$i" -le 255 ]; do eval "exec $i>&-"; i=$((i+1)); done
 exec /data/zygote_exec'

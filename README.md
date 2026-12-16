@@ -43,7 +43,7 @@ Android-приложение **OriginGSI** (Java + XML, без Gradle).
 - Данные, payload и логи — в `/data/local/tmp/z9_stage`; кэш загрузки —
   в приватном каталоге приложения. Стоковые данные не изменяются.
 
-Текущая версия APK: **2.0.1** (`versionCode 41`), пакет `com.iqoofurry.gsi`.
+Текущая версия APK: **2.0.2** (`versionCode 42`), пакет `com.iqoofurry.gsi`.
 
 ---
 
@@ -306,6 +306,21 @@ Evolution X — Android 17, поэтому для него использует�
 
 ## Дорожная карта
 
+- **2.0.2** (`versionCode 42`) — исправлен запуск Evolution X 12.4 до
+  рабочего стола. Причина падения: гостевой Android 17 `system_server`
+  падал с `SIGABRT` в `SensorService` (`assertion "bad access: a wrong
+  tag"`), потому что вендорный sensors HAL объявлен как AIDL V2, а
+  гостевая `libsensorservice.so` собрана под V3. Для EvoX теперь
+  поставляется пропатченная копия его собственной `libsensorservice.so`
+  (проверки тега в `convertToSensorEvent` заменены на NOP, как в
+  Lineage-профиле). Дополнительно: `services_patched.jar` EvoX обновлён
+  до протестированного upstream-варианта; в `50_return.sh` гостевые
+  процессы определяются по device корня `/proc/<pid>/root` (а не по
+  `/postinstall`), добавлены восстановление свойств и чистый перезапуск
+  host `surfaceflinger`, повторный запуск host `zygote`, копирование
+  гостевого `logcat`/dropbox; экспорт логов больше не копирует огромные
+  `kmsg`/`logcat` целиком и не упирается в таймаут. Профиль LineageOS
+  не изменён.
 - **2.0.1** (`versionCode 41`) — исправлена распаковка Evolution X
   («распаковка образа не удалась (код 10)»). Архив в кэше приложения всегда
   называется `gsi-evox.7z`, хотя внутри `.img.xz`; скрипт определял формат
