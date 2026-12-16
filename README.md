@@ -1,181 +1,179 @@
 # OriginGSI
 
-**LineageOS 23.2 и Evolution X 12.4 как userspace-контейнеры на iQOO Z9 Turbo.**
-Без перепрошивки, без изменения разделов и без затрагивания стоковых данных.
+**English** | **Русский:** [README.ru.md](README.ru.md)
 
-Проект запускает распакованный GSI-образ в отдельном mount namespace поверх
-OriginOS: ядро и часть HAL остаются стоковыми, а framework, SurfaceFlinger,
-zygote и приложения — гостевыми. В одном APK лежат три системы — LineageOS
-23.2 Vanilla, LineageOS 23.2 GApps и Evolution X 12.4 (Android 17). Нужную
-систему выбирают карточкой в приложении; у каждой свой образ и свои данные,
-переключение не требует повторной распаковки. Управление вынесено в
-Android-приложение **OriginGSI** (Java + XML, без Gradle).
+**LineageOS 23.2 and Evolution X 12.4 as userspace containers on the iQOO Z9 Turbo.**
+No flashing, no partition changes, and no stock data touched.
 
-> English: a userspace GSI container for the iQOO Z9 Turbo (OriginOS 16 /
-> Android 16). The APK ships three pinned systems (LineageOS 23.2 Vanilla,
-> LineageOS 23.2 GApps, Evolution X 12.4) with per-system images and userdata.
-> No stock partitions are modified.
+The project boots an unpacked GSI image in a separate mount namespace on top of
+OriginOS: the kernel and some HALs stay stock, while the framework,
+SurfaceFlinger, zygote, and apps are guest-side. A single APK ships three
+systems — LineageOS 23.2 Vanilla, LineageOS 23.2 GApps, and Evolution X 12.4
+(Android 17). You select the desired system with a card in the app; each one
+has its own image and its own data, and switching does not require unpacking
+again. Control is handled by the **OriginGSI** Android app (Java + XML, no
+Gradle).
 
 ---
 
-## Возможности
+## Features
 
-- Три системы на выбор: **LineageOS 23.2 Vanilla**, **LineageOS 23.2 GApps**
-  и **Evolution X 12.4** (Android 17). Карточка системы — это и выбор, и
-  кнопка «Скачать и подготовить».
-- Загрузка до рабочего стола (SetupWizard → launcher) для каждой системы.
-- Гостевые `surfaceflinger`, `bootanimation`, `zygote64`, `system_server`.
-- Тач, аппаратные кнопки, навигация, звук.
-- Wi-Fi гостя и проводной ADB во время сессии.
-- Выход из гостя: **Vol Up + Vol Down, удерживать 2 секунды**; после
-  того как экран погаснет, кнопки можно отпустить.
-- Health-watchdog: аварийный возврат при сбое загрузки, падении
-  `system_server` или низком заряде.
-- Скачивание GSI с SourceForge или GitHub с докачкой, проверка sha256
-  архива, распаковка потоком, проверка образа и payload. Архивы кэшируются
-  по системе.
-- Гостевая `/data` — разреженный ext4-образ: `userdata-lineage.img` общий
-  для Vanilla и GApps, `userdata-evox.img` — отдельный для Evolution X.
-  Приложения и настройки гостя переживают выход и повторный запуск, а на
-  диске образ занимает только фактически записанные блоки.
-- Настройки: занятое место по системам, размер гостевого образа
-  (16 / 24 / 32 ГиБ), очистка данных, удаление образов, экспорт логов.
-- Данные, payload и логи — в `/data/local/tmp/z9_stage`; кэш загрузки —
-  в приватном каталоге приложения. Стоковые данные не изменяются.
+- Three systems to choose from: **LineageOS 23.2 Vanilla**, **LineageOS 23.2
+  GApps**, and **Evolution X 12.4** (Android 17). The system card is both the
+  selector and the “Download and prepare” button.
+- Boots to the home screen (SetupWizard → launcher) for every system.
+- Guest `surfaceflinger`, `bootanimation`, `zygote64`, `system_server`.
+- Touch, hardware buttons, navigation, audio.
+- Guest Wi-Fi and wired ADB during the session.
+- Leaving the guest: **Vol Up + Vol Down, hold for 2 seconds**; once the
+  screen goes dark, release the buttons.
+- Health watchdog: emergency return on boot failure, `system_server` crash, or
+  low battery.
+- GSI downloads from SourceForge or GitHub with resume support, archive sha256
+  verification, streaming unpacking, and image/payload verification. Archives
+  are cached per system.
+- Guest `/data` is a sparse ext4 image: `userdata-lineage.img` is shared by
+  Vanilla and GApps, while `userdata-evox.img` is separate for Evolution X.
+  Guest apps and settings survive exiting and relaunching, and the image only
+  occupies blocks actually written on disk.
+- Settings: used space by system, guest image size (16 / 24 / 32 GiB), data
+  wipe, image removal, log export.
+- Data, payloads, and logs live in `/data/local/tmp/z9_stage`; the download
+  cache is in the app's private directory. Stock data is never modified.
 
-Текущая версия APK: **2.0.2** (`versionCode 42`), пакет `com.iqoofurry.gsi`.
+Current APK version: **2.0.2** (`versionCode 42`), package `com.iqoofurry.gsi`.
 
 ---
 
-## Требования
+## Requirements
 
-| Что | Значение |
+| Item | Value |
 |---|---|
-| Устройство | iQOO Z9 Turbo (PD2352 / V2352GA) |
-| Прошивка | OriginOS 16 / Android 16 |
+| Device | iQOO Z9 Turbo (PD2352 / V2352GA) |
+| Firmware | OriginOS 16 / Android 16 |
 | Root | SukiSU / KernelSU (`u:r:ksu:s0`) |
-| Архитектура | arm64 (GSI только 64-бит) |
-| ADB | по проводу USB |
-| Свободное место | от 14 ГиБ (образы ~2.7–3.4 ГиБ; гостевая `/data` растёт по мере установки) |
-| Заряд | не ниже 10 %; для тяжёлых установок — выше 50 % |
+| Architecture | arm64 (GSI is 64-bit only) |
+| ADB | USB cable |
+| Free space | from 14 GiB (images ~2.7–3.4 GiB; guest `/data` grows as apps are installed) |
+| Battery | at least 10%; above 50% for heavy installs |
 
-Root в SukiSU временный и может теряться после перезагрузки — перед запуском
-проверьте, что приложение получило `su`.
+Root in SukiSU is temporary and may be lost after a reboot — before launching,
+check that the app has been granted `su`.
 
 ---
 
-## Быстрый старт
+## Quick start
 
-### 1. Собрать APK
+### 1. Build the APK
 
-Нужен Android SDK с `build-tools/34.0.0` и `platforms/android-34`.
+Requires the Android SDK with `build-tools/34.0.0` and `platforms/android-34`.
 
 ```sh
 SDK=/path/to/android-sdk ./gsi/gsi-launcher/build_apk.sh
 ```
 
-Результат: `gsi/gsi-launcher/dist/z9-gsi-launcher.apk`.
-Готовый APK также лежит в
+Result: `gsi/gsi-launcher/dist/z9-gsi-launcher.apk`.
+A ready-made APK is also available under
 [Releases](https://github.com/iqoofurry/OriginGSI/releases).
 
-### 2. Установить на телефон
+### 2. Install on the phone
 
 ```sh
 adb push gsi/gsi-launcher/dist/z9-gsi-launcher.apk /data/local/tmp/origin-gsi.apk
 adb shell pm install -r -g --user 0 /data/local/tmp/origin-gsi.apk
 ```
 
-Если `adb install` падает на Incremental (`INSTALL_FAILED_MEDIA_UNAVAILABLE`),
-используйте именно связку `adb push` + `pm install`, как выше.
+If `adb install` fails on Incremental (`INSTALL_FAILED_MEDIA_UNAVAILABLE`),
+use exactly the `adb push` + `pm install` sequence above.
 
-### 3. Выбрать и подготовить систему
+### 3. Select and prepare a system
 
-1. Откройте **OriginGSI** и выдайте приложению root в SukiSU.
-2. Пролистайте карусель и выберите карточку системы. Мини-табы
-   **Vanilla / GApps / Evo X** переключают её одним нажатием.
-3. Нажмите на карточке **«Скачать и подготовить»** — архив скачается,
-   проверится по sha256, распакуется в `images/<id>/system.raw` и
-   разложится payload в `/data/local/tmp/z9_stage`.
-4. Повторите для другой системы, если нужна она. Скачанные образы
-   хранятся одновременно и не мешают друг другу.
+1. Open **OriginGSI** and grant the app root in SukiSU.
+2. Scroll the carousel and select a system card. The mini-tabs
+   **Vanilla / GApps / Evo X** switch it with a single tap.
+3. Tap **“Download and prepare”** on the card — the archive is downloaded,
+   verified against sha256, unpacked into `images/<id>/system.raw`, and the
+   payload is deployed into `/data/local/tmp/z9_stage`.
+4. Repeat for another system if you need it. Downloaded images are kept
+   simultaneously and do not interfere with each other.
 
-### 4. Запустить систему
+### 4. Launch the system
 
-Нажмите **«Запустить»** на выбранной карточке. Приложение свернётся,
-экран перейдёт в гостевую систему. Перед запуском выбранная система
-записывается в `active_system`, а нужный `userdata-*` — в `active_userdata`.
+Tap **“Launch”** on the selected card. The app minimizes and the screen
+switches to the guest system. Before launching, the selected system is
+written to `active_system` and the required `userdata-*` to `active_userdata`.
 
-### 5. Выйти обратно в OriginOS
+### 5. Return to OriginOS
 
-**Vol Up + Vol Down, 2 секунды.** Как только экран погаснет — отпустите
-кнопки: возврат уже запущен и занимает несколько секунд. Держать кнопки
-дальше не нужно (долгое удержание может привести к аппаратному сбросу).
-Авто-возврат по умолчанию выключен; health-watchdog срабатывает только при
-сбое. Ход возврата пишется в `/data/local/tmp/z9_stage/data/return.log`.
+**Vol Up + Vol Down, 2 seconds.** As soon as the screen goes dark, release the
+buttons: the return is already running and takes a few seconds. There is no
+need to keep holding the buttons (holding too long may trigger a hardware
+reset). Auto-return is off by default; the health watchdog triggers only on
+failure. The return progress is written to
+`/data/local/tmp/z9_stage/data/return.log`.
 
 ---
 
-## Как это работает
+## How it works
 
 ```
 OriginOS (host)
 │
-├─ host kernel / binder / servicemanager / vendor HAL   (общие)
-├─ host vold / gatekeeperd / netd                       (общие)
-├─ host UI                                             (останавливается)
+├─ host kernel / binder / servicemanager / vendor HAL   (shared)
+├─ host vold / gatekeeperd / netd                       (shared)
+├─ host UI                                             (stopped)
 │
-└─ unshare -m  →  chroot/pivot_root в $STAGE/rootfs
-   ├─ guest keystore2  (свой SP, свой /data/misc/keystore)
+└─ unshare -m  →  chroot/pivot_root into $STAGE/rootfs
+   ├─ guest keystore2  (own SP, own /data/misc/keystore)
    ├─ guest surfaceflinger
    ├─ guest bootanimation
-   ├─ guest zygote64  →  system_server  →  приложения
+   ├─ guest zygote64  →  system_server  →  apps
    └─ guest /data  →  loop-ext4
-        $STAGE/userdata-lineage.img  (LineageOS, 16 ГиБ)
-        $STAGE/userdata-evox.img     (Evolution X, 16 ГиБ)
+        $STAGE/userdata-lineage.img  (LineageOS, 16 GiB)
+        $STAGE/userdata-evox.img     (Evolution X, 16 GiB)
 ```
 
-Ключевые правила:
+Key rules:
 
-- Образы систем лежат раздельно: `$STAGE/images/<id>/system.raw`
-  (`lineage-vanilla`, `lineage-gapps`, `evox`); активный выбирает
+- System images are stored separately: `$STAGE/images/<id>/system.raw`
+  (`lineage-vanilla`, `lineage-gapps`, `evox`); the active one is selected by
   `$STAGE/active_system`.
-- GSI-образ (`system.raw`) монтируется **read-only** через loop.
-- Гостевая `/data` — отдельный ext4-образ в stage, смонтированный через
-  loop **read-write**. Host `/data` и host-логи не трогаются; при выходе
-  образ отмонтируется, при следующем запуске — `e2fsck` и повторное
-  монтирование.
-- LineageOS Vanilla и GApps делят `userdata-lineage.img`; Evolution X
-  работает со своим `userdata-evox.img`. При смене системы данные другой
-  системы остаются на диске.
-- Набор патчей framework/zygote берётся из профиля активной системы:
-  `$STAGE/profiles/lineage` или `$STAGE/profiles/evox`.
-- Host UI останавливается на время сессии, затем поднимается обратно.
-- Сеть: host и гость используют один `netd`, поэтому перед стартом гостя
-  сети host очищаются, а после возврата — сети гостя.
+- The GSI image (`system.raw`) is mounted **read-only** via loop.
+- Guest `/data` is a separate ext4 image in the stage, mounted via loop
+  **read-write**. Host `/data` and host logs are untouched; on exit the image
+  is unmounted, and on the next launch it is `e2fsck`-checked and remounted.
+- LineageOS Vanilla and GApps share `userdata-lineage.img`; Evolution X uses
+  its own `userdata-evox.img`. When switching systems, the other system's data
+  remains on disk.
+- The framework/zygote patch set comes from the active system's profile:
+  `$STAGE/profiles/lineage` or `$STAGE/profiles/evox`.
+- Host UI is stopped for the duration of the session, then brought back up.
+- Networking: host and guest share one `netd`, so host networks are cleared
+  before the guest starts, and guest networks are cleared after returning.
 
-Скрипты контейнера лежат в
-`gsi/gsi-launcher/assets/scripts/`; они же попадают в APK и раскладываются
-в `/data/local/tmp/z9_stage` при подготовке.
+Container scripts live in `gsi/gsi-launcher/assets/scripts/`; they are packaged
+into the APK and deployed to `/data/local/tmp/z9_stage` during preparation.
 
 ---
 
-## Структура репозитория
+## Repository structure
 
 ```
 .
 ├── README.md
+├── README.ru.md
 ├── .gitignore
-└── gsi/gsi-launcher/            # OriginGSI: APK-лаунчер
-    ├── src/                     # Java-исходники
-    ├── res/                     # layout, strings, drawables
-    ├── assets/scripts/          # скрипты контейнера (payload)
-    ├── assets/payload/          # бинарники payload (lineage, xgsi, evox)
-    ├── assets/7zz               # распаковщик 7z (arm64)
-    ├── assets/gsi.json          # закреплённые параметры трёх систем
-    ├── assets/payload.list      # sha256 файлов payload
-    ├── payload.map              # карта «куда / откуда / права»
+└── gsi/gsi-launcher/            # OriginGSI: APK launcher
+    ├── src/                     # Java sources
+    ├── res/                     # layouts, strings, drawables
+    ├── assets/scripts/          # container scripts (payload)
+    ├── assets/payload/          # payload binaries (lineage, xgsi, evox)
+    ├── assets/7zz               # 7z unpacker (arm64)
+    ├── assets/gsi.json          # pinned parameters of the three systems
+    ├── assets/payload.list      # sha256 of payload files
+    ├── payload.map              # map “destination / source / permissions”
     ├── AndroidManifest.xml
-    ├── build_apk.sh             # сборка без Gradle
+    ├── build_apk.sh             # build without Gradle
     └── dist/
         ├── z9-gsi-launcher.apk
         └── z9-gsi-launcher.apk.sha256
@@ -183,217 +181,217 @@ OriginOS (host)
 
 ---
 
-## Закреплённые образы
+## Pinned images
 
-Все параметры (URL, размер, sha256 архива и образа) зашиты в APK и
-генерируются в `assets/gsi.json`. Несовпадение размера или sha256
-блокирует запуск; подменить образ без выпуска нового APK нельзя.
+All parameters (URL, size, sha256 of archive and image) are hardcoded in the
+APK and generated into `assets/gsi.json`. A size or sha256 mismatch blocks
+launch; the image cannot be substituted without releasing a new APK.
 
 ### LineageOS 23.2 Vanilla
 
-| Параметр | Значение |
+| Parameter | Value |
 |---|---|
 | GSI | LineageOS 23.2, Vanilla, EXT4 |
-| Версия | `20260524` |
-| Источник | SourceForge, MisterZtr |
-| Архив sha256 | `4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da` |
-| Размер архива | `922022276` |
-| Образ sha256 | `7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff` |
-| Размер образа | `2733260800` |
-| Гостевые данные | `userdata-lineage.img` |
+| Version | `20260524` |
+| Source | SourceForge, MisterZtr |
+| Archive sha256 | `4eba20225472917923c4ba6f2367ba99babcd4c847b03ddd97c315745c54c2da` |
+| Archive size | `922022276` |
+| Image sha256 | `7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff` |
+| Image size | `2733260800` |
+| Guest data | `userdata-lineage.img` |
 
 ### LineageOS 23.2 GApps
 
-| Параметр | Значение |
+| Parameter | Value |
 |---|---|
 | GSI | LineageOS 23.2, GApps (MindTheGapps), EXT4 |
-| Версия | `20260524` |
-| Источник | SourceForge, MisterZtr |
-| Архив sha256 | `22b3c069445cc3d54819361a1636f7b27ff455dc547f300b868cecddb1b2e22d` |
-| Размер архива | `1167859370` |
-| Образ sha256 | `321ff2fc3a498109bec94a38b515f3c709cc1534320c897cddb587f6aa4303d4` |
-| Размер образа | `3446353920` |
-| Гостевые данные | `userdata-lineage.img` (общие с Vanilla) |
+| Version | `20260524` |
+| Source | SourceForge, MisterZtr |
+| Archive sha256 | `22b3c069445cc3d54819361a1636f7b27ff455dc547f300b868cecddb1b2e22d` |
+| Archive size | `1167859370` |
+| Image sha256 | `321ff2fc3a498109bec94a38b515f3c709cc1534320c897cddb587f6aa4303d4` |
+| Image size | `3446353920` |
+| Guest data | `userdata-lineage.img` (shared with Vanilla) |
 
 ### Evolution X 12.4
 
-| Параметр | Значение |
+| Parameter | Value |
 |---|---|
 | GSI | Evolution X 12.4, Vanilla, ARM64-AB, EXT4 |
-| Версия | `20261201` |
-| Источник | GitHub, Doze-off/EvoX_treble |
-| Архив sha256 | `897cd88fcf1aed1d91f0c0210ffc883e429076fa876637a9ad9aaf4ccea9705e` |
-| Размер архива | `1030358452` (`.img.xz`) |
-| Образ sha256 | `e5a0b0c167e3bcbfda2b184a837ac5549145e24661cc87d36a487dee3fcc7993` |
-| Размер образа | `3352383488` |
-| Гостевые данные | `userdata-evox.img` (отдельные) |
-| Профиль | `profiles/evox`: SDK 37, `classpath.exports`, `boot.properties` |
+| Version | `20261201` |
+| Source | GitHub, Doze-off/EvoX_treble |
+| Archive sha256 | `897cd88fcf1aed1d91f0c0210ffc883e429076fa876637a9ad9aaf4ccea9705e` |
+| Archive size | `1030358452` (`.img.xz`) |
+| Image sha256 | `e5a0b0c167e3bcbfda2b184a837ac5549145e24661cc87d36a487dee3fcc7993` |
+| Image size | `3352383488` |
+| Guest data | `userdata-evox.img` (separate) |
+| Profile | `profiles/evox`: SDK 37, `classpath.exports`, `boot.properties` |
 
-Evolution X — Android 17, поэтому для него используется отдельный
-`zygote_exec` XGSI, собственный `framework_patched.jar`/`services_patched.jar`
-и `boot.properties` (`ro.config.isolated_compilation_enabled=false`,
-`persist.sysui.disableBlur=true`). Профиль считается экспериментальным.
+Evolution X is Android 17, so it uses a separate XGSI `zygote_exec`, its own
+`framework_patched.jar`/`services_patched.jar`, and `boot.properties`
+(`ro.config.isolated_compilation_enabled=false`,
+`persist.sysui.disableBlur=true`). The profile is considered experimental.
 
 ---
 
-## Ограничения
+## Limitations
 
-- **Не для повседневного использования.** Это экспериментальный контейнер.
-- **Evolution X — экспериментально.** Android 17 (SDK 37) требует
-  отдельного `zygote_exec` и профиля патчей; возможны несовместимости
-  framework/APEX, которые ещё проверяются на устройстве. Если EvoX не
-  стартует, вернитесь на LineageOS карточкой — данные LineageOS останутся
-  на месте.
-- **64-бит only.** 32-битные APK (`armeabi-v7a`) не устанавливаются и не
-  запускаются: в контейнере только `zygote64`.
-- **Общие vendor HAL, `gatekeeperd` и `vold`.** `keystore2` у гостя теперь
-  свой (`data/misc/keystore` внутри `userdata-*.img`), но `gatekeeperd` и
-  TEE-gatekeeper общие с host. Поэтому в гостевой системе не задавайте
-  PIN/графический ключ и не записывайте отпечаток: это может затереть
-  состояние host.
-- **Камера намеренно отключена:** host `cameraserver` роняет гостевой
-  `system_server`.
-- **Wi-Fi и DNS** работают, но возможны конфликты netId между host и
-  гостем; лечится перезапуском `netd` (уже автоматизировано).
-- **ADB в госте — отдельный.** Эмулированное хранилище монтируется в
-  `/storage/emulated/0` (и `/storage/self/primary`), поэтому `/sdcard` в
-  гостевой сессии доступен; установка приложений:
+- **Not for daily use.** This is an experimental container.
+- **Evolution X is experimental.** Android 17 (SDK 37) requires a separate
+  `zygote_exec` and patch profile; framework/APEX incompatibilities are still
+  being tested on the device. If EvoX does not boot, switch back to LineageOS
+  using the card — LineageOS data stays in place.
+- **64-bit only.** 32-bit APKs (`armeabi-v7a`) cannot be installed or run:
+  the container only has `zygote64`.
+- **Shared vendor HALs, `gatekeeperd`, and `vold`.** The guest now has its own
+  `keystore2` (`data/misc/keystore` inside `userdata-*.img`), but `gatekeeperd`
+  and the TEE gatekeeper are shared with the host. Therefore do not set a
+  PIN/pattern or enroll a fingerprint in the guest system: this may overwrite
+  host state.
+- **Camera is intentionally disabled:** the host `cameraserver` crashes the
+  guest `system_server`.
+- **Wi-Fi and DNS** work, but netId conflicts between host and guest are
+  possible; restarting `netd` fixes them (already automated).
+- **ADB in the guest is separate.** Emulated storage is mounted at
+  `/storage/emulated/0` (and `/storage/self/primary`), so `/sdcard` in the
+  guest session is accessible; installing apps:
   `adb push app.apk /data/local/tmp/` → `pm install -r --user 0 ...`.
-- **Google Play не устанавливает приложения.** Нажатие «Установить» в Play
-  завершается кодом `1047` («Освободите место»), хотя свободного места
-  достаточно: Play падает до создания install-сессии и загрузки. Установка
-  через `adb`/`pm install` работает. Причина ещё выясняется (см. `STATUS.md`).
-- **Низкий заряд.** На 10–20 % под нагрузкой возможен аппаратный сброс
-  питания. Заряжайте телефон перед тестами.
-- **Ребут при возврате (исправлено в 1.7.4).** В 1.7.3 `50_return.sh`
-  искал гостевые процессы по подстроке `z9_stage` в `mountinfo`. Но
-  `20_prepare.sh` монтирует rootfs и payload-loop'ы в host-namespace,
-  поэтому эта строка была у **каждого** host-процесса: возврат находил
-  ~965 «гостевых» PID и убивал host `vold`, после чего init выполнял
-  `reboot_on_failure reboot,vold-failed`. В 1.7.4 гость определяется по
-  корню процесса (`/proc/<pid>/root` внутри rootfs / device / loop-root),
-  host-процессы под фильтр не попадают. На прошивке по-прежнему остаётся
-  `reboot_on_failure` у `vold`, но теперь его никто не трогает.
-- **Аппаратный сброс при долгом простое (до конца не выяснен).** В тесте
-  1.7.6 после ~6–10 минут простоя в GSI устройство один раз ушло в hard
-  reset (`vivoboot.bootreason=...PS_HOLD`). При этом в `kmsg` нет паники и
-  срабатывания watchdog, `pet_watchdog` шёл до последней секунды, в dropbox
-  нет `SYSTEM_RESTART`, `gh-watchdog` включён (`disable=0`). То есть по
-  логам это не `reboot_on_failure` и не отключённый watchdog; причина на
-  уровне платформы. `60_logs.sh` собирает `watchdog_diag.log` для
-  дальнейшей диагностики. До выяснения не оставляйте GSI надолго без
-  действий.
-- **Root теряется после перезагрузки** (особенность SukiSU).
-- **Обновление до 1.9.x:** раскладка сменилась на
-  `images/<id>/system.raw` и `userdata-lineage.img`; установщик payload
-  автоматически переносит старые `system.raw` и `userdata.img`. Данные
-  гостя из 1.6.x по-прежнему не переносятся. Старый каталог
-  `/data/local/tmp/z9_stage/data` остаётся на диске до ручной очистки.
-- **Разблокировка без пароля (1.7.3+).** У гостя собственный `keystore2`:
-  на время сессии host-экземпляр останавливается, а гость поднимает свой
-  `/system/bin/keystore2` с базой в `userdata-*.img`. Поэтому `user 0` сам
-  создаёт synthetic password и ключ-протектор на этом аппарате — пароль
-  OriginOS не нужен, seed и ключи конкретного телефона больше не
-  используются. Это возможно потому, что гостевой `/data` — обычный
-  ext4-образ, а не настоящий FBE. Приложения, которым нужен Android
-  Keystore, получают отдельный гостевой namespace; ключи host из GSI
-  недоступны. По-прежнему не задавайте локскрин/PIN и отпечаток в GSI:
-  `gatekeeperd` и TEE общие с host.
-- Исправление bootanimation в 1.6.8 (`service.bootanim.exit` и принудительная
-  яркость панели) ещё проверяется на устройстве.
+- **Google Play cannot install apps.** Tapping “Install” in Play finishes with
+  code `1047` (“Free up space”) even though there is enough free space: Play
+  crashes before creating the install session and downloading. Installing via
+  `adb`/`pm install` works. The root cause is still under investigation (see
+  `STATUS.md`).
+- **Low battery.** At 10–20% under load, a hardware power-off is possible.
+  Charge the phone before testing.
+- **Reboot on return (fixed in 1.7.4).** In 1.7.3 `50_return.sh` looked for
+  guest processes by the substring `z9_stage` in `mountinfo`. But
+  `20_prepare.sh` mounts the rootfs and payload loops in the host namespace,
+  so that string was present in **every** host process: return found ~965
+  “guest” PIDs and killed host `vold`, after which init ran
+  `reboot_on_failure reboot,vold-failed`. In 1.7.4 the guest is identified by
+  the process root (`/proc/<pid>/root` inside rootfs / device / loop-root),
+  and host processes do not match the filter. The firmware still retains
+  `reboot_on_failure` for `vold`, but now nothing touches it.
+- **Hardware reset on long idle (not fully understood).** In the 1.7.6 test,
+  after ~6–10 minutes of idle in the GSI the device once went into hard reset
+  (`vivoboot.bootreason=...PS_HOLD`). At the same time `kmsg` has no panic or
+  watchdog trigger, `pet_watchdog` ran until the last second, dropbox has no
+  `SYSTEM_RESTART`, and `gh-watchdog` is enabled (`disable=0`). So according
+  to the logs this is neither `reboot_on_failure` nor a disabled watchdog; the
+  cause is at the platform level. `60_logs.sh` collects `watchdog_diag.log`
+  for further diagnostics. Until this is clarified, do not leave the GSI
+  unattended for long periods.
+- **Root is lost after reboot** (a SukiSU quirk).
+- **Upgrading to 1.9.x:** the layout changed to `images/<id>/system.raw` and
+  `userdata-lineage.img`; the payload installer automatically migrates the old
+  `system.raw` and `userdata.img`. Guest data from 1.6.x is still not migrated.
+  The old `/data/local/tmp/z9_stage/data` directory remains on disk until
+  removed manually.
+- **Unlocking without a password (1.7.3+).** The guest has its own
+  `keystore2`: during a session the host instance is stopped, and the guest
+  starts its own `/system/bin/keystore2` with its database in
+  `userdata-*.img`. Therefore `user 0` creates its own synthetic password and
+  protector key on this device — the OriginOS password is not needed, and the
+  specific phone's seed and keys are no longer used. This works because guest
+  `/data` is a plain ext4 image, not real FBE. Apps that need Android Keystore
+  get a separate guest namespace; host keys from the GSI are unreachable. As
+  before, do not set a lock screen/PIN or fingerprint in the GSI:
+  `gatekeeperd` and the TEE are shared with the host.
+- The bootanimation fix in 1.6.8 (`service.bootanim.exit` and forced panel
+  brightness) is still being tested on the device.
 
 ---
 
-## Дорожная карта
+## Roadmap
 
-- **2.0.2** (`versionCode 42`) — исправлен запуск Evolution X 12.4 до
-  рабочего стола. Причина падения: гостевой Android 17 `system_server`
-  падал с `SIGABRT` в `SensorService` (`assertion "bad access: a wrong
-  tag"`), потому что вендорный sensors HAL объявлен как AIDL V2, а
-  гостевая `libsensorservice.so` собрана под V3. Для EvoX теперь
-  поставляется пропатченная копия его собственной `libsensorservice.so`
-  (проверки тега в `convertToSensorEvent` заменены на NOP, как в
-  Lineage-профиле). Дополнительно: `services_patched.jar` EvoX обновлён
-  до протестированного upstream-варианта; в `50_return.sh` гостевые
-  процессы определяются по device корня `/proc/<pid>/root` (а не по
-  `/postinstall`), добавлены восстановление свойств и чистый перезапуск
-  host `surfaceflinger`, повторный запуск host `zygote`, копирование
-  гостевого `logcat`/dropbox; экспорт логов больше не копирует огромные
-  `kmsg`/`logcat` целиком и не упирается в таймаут. Профиль LineageOS
-  не изменён.
-- **2.0.1** (`versionCode 41`) — исправлена распаковка Evolution X
-  («распаковка образа не удалась (код 10)»). Архив в кэше приложения всегда
-  называется `gsi-evox.7z`, хотя внутри `.img.xz`; скрипт определял формат
-  по расширению и передавал 7zz имя файла, а xz-поток в ответ молча отдавал
-  0 байт с кодом 0 — размер не совпадал с пином. Теперь формат определяется
-  по magic-байтам (`fd 37 7a 58 5a 00`), плюс есть повторная попытка без
-  имени файла. LineageOS не затронут.
-- **2.0** (`versionCode 40`) — большое обновление хранилища и
-  сети. `StorageManager` в гостевом `services.jar` теперь отдаёт
-  синтетические тома `emulated;0` и `private` (`getVolumeList` и
-  `getVolumes`): `sm list-volumes all` показывает смонтированные тома,
-  работают скриншоты, `content://media/external_primary`, выбор файлов и
-  скачивание в «Загрузки». Исправлена сеть гостевых приложений: `netfix`
-  заполняет оба BPF-набора `netd` (`uid_permission_map` и `uid_owner_map`)
-  для uid ≥ 10000, keeper обновляет их раз в 15 с — DNS и загрузки
-  работают во всех приложениях, а не только в браузере. Патч хранилища
-  собран и для Evolution X (с сохранением его прежних модификаций
-  `services.jar`), payload разделён по профилям `lineage`/`evox`, поэтому
-  каждая система получает свой набор. UI: анимации и микровзаимодействия,
-  убраны лишние toast, отполирован главный экран. Известное ограничение:
-  Google Play всё ещё показывает «Освободите место» (код 1047) при
-  установке — APK ставятся через `adb`/`pm install`.
-- **1.9.0** (`versionCode 35`) — новый UI по `дизайн.md`:
-  карусель карточек систем с мини-табами, телеметрия подготовки прямо на
-  карточке, терминал сессии, экран настроек. В APK добавлена третья
-  система — **Evolution X 12.4** (Android 17) с закреплённым архивом с
-  GitHub, отдельным `userdata-evox.img` и профилем патчей `profiles/evox`.
-  LineageOS Vanilla и GApps делят `userdata-lineage.img`. Раскладка
-  переведена на `images/<id>/system.raw` с автоматической миграцией
-  старого layout. Скачивание каждой системы кэшируется отдельно.
-- **1.8.0** — два жёстко закреплённых варианта в одном APK:
-  **Vanilla** и **GApps (MindTheGapps)**.
-- **1.7.8** — устранён сброс устройства через ~6 минут сессии.
-  Причина — `vivo_daemon` (HangVivo): при пропаже host `system_server` он
-  взводит PMIC-watchdog (`vivo_wdt_monitor_start:0x03|300` +
-  `pmic_wdt_enable:0x03|300`, пет `120/100 ×3`), и `init`-disable уже не
-  спасает. На сессию демон переводится в `SIGSTOP`, suppressor следит за
-  перезапуском, `50_return.sh` делает `SIGCONT` только после подъёма host
-  `system_server`. `gh-watchdog` наоборот держится включённым (`disable=0`):
-  upstream `echo 1` останавливает петтинг и сам приводит к
-  `PMIC_WATCHDOG_S2`. Отдельный `wdog_guard.sh` удалён. Проверено: 20.5 мин
-  сессии, ни одного взвода watchdog, возврат штатный.
-- **1.7.7** — промежуточная сборка (`versionCode 33`): тот же фикс
-  `vivo_daemon`, плюс документация разбора в `STATUS.md`.
-- **1.7.6** — починено эмулированное хранилище: `StorageManager`
-  при отсутствии primary-тома добавляет синтетический `external_primary`
-  (`emulated;0` → `/storage/emulated/0`), поэтому `MediaProvider` находит
-  том (`scan_volume` больше не бросает `Volume external_primary not found`),
-  работают скриншоты и загрузки. Плюс `/storage/emulated/0`,
-  `/storage/self/primary` и `/mnt/user/0/emulated` монтируются в контейнере.
-  Watchdog больше не отключается: `gh-watchdog/disable` принудительно `0`,
-  `pet_watchdog` проверяется; добавлена диагностика в `60_logs.sh`.
-- **1.7.4** — исправлен возврат: гостевые процессы определяются
-  по корню, а не по строке `z9_stage` в `mountinfo`. В 1.7.3 фильтр
-  совпадал с host-процессами и убивал host `vold` → перезагрузка
-  (`vold-failed`). Плюс подробный лог каждого убитого гостевого PID.
-- **1.7.3** — универсальная разблокировка: гость поднимает
-  собственный `keystore2` и создаёт свой SP на любом Z9 Turbo, без пароля
-  OriginOS и без привязки к ключам конкретного аппарата.
-- **1.7.2** — надёжный выход по Vol Up + Vol Down: host
-  surfaceflinger поднимается сразу после остановки гостя (экран не остаётся
-  чёрным), панель удерживается включённой, gh-watchdog не включается обратно
-  до перезагрузки, добавлен `return.log`.
-- **1.7.1** — рабочий запуск с изолированной `/data` на разреженном
-  ext4-образе `userdata.img`: passwordless seed synthetic password, GSI
-  разблокируется без пароля OriginOS.
-- **1.7.0** — первый выпуск со sparse `userdata.img`.
+- **2.0.2** (`versionCode 42`) — fixed Evolution X 12.4 booting to the home
+  screen. Root cause of the crash: the guest Android 17 `system_server` died
+  with `SIGABRT` in `SensorService` (`assertion "bad access: a wrong tag"`)
+  because the vendor sensors HAL is declared as AIDL V2 while the guest
+  `libsensorservice.so` is built for V3. EvoX now ships a patched copy of its
+  own `libsensorservice.so` (tag checks in `convertToSensorEvent` replaced
+  with NOPs, as in the Lineage profile). Additionally: EvoX's
+  `services_patched.jar` was updated to the tested upstream variant; in
+  `50_return.sh` guest processes are identified by the root device of
+  `/proc/<pid>/root` (not by `/postinstall`), property restoration and a clean
+  host `surfaceflinger` restart were added, host `zygote` is restarted again
+  if needed, and guest `logcat`/dropbox are copied; log export no longer
+  copies huge `kmsg`/`logcat` files in full and does not hit the timeout. The
+  LineageOS profile was not changed.
+- **2.0.1** (`versionCode 41`) — fixed Evolution X unpacking
+  (“image unpacking failed (code 10)”). The cached archive in the app's cache
+  is always named `gsi-evox.7z` even though it is `.img.xz` inside; the script
+  detected the format by extension and passed the filename to 7zz, while the
+  xz stream silently returned 0 bytes with exit code 0 — the size did not
+  match the pin. Now the format is detected by magic bytes
+  (`fd 37 7a 58 5a 00`), plus there is a retry without the filename.
+  LineageOS is unaffected.
+- **2.0** (`versionCode 40`) — major storage and network update.
+  `StorageManager` in the guest `services.jar` now exposes synthetic volumes
+  `emulated;0` and `private` (`getVolumeList` and `getVolumes`):
+  `sm list-volumes all` shows mounted volumes, screenshots,
+  `content://media/external_primary`, file picking, and downloads to
+  “Downloads” work. Guest app networking was fixed: `netfix` fills both `netd`
+  BPF maps (`uid_permission_map` and `uid_owner_map`) for uid ≥ 10000, and a
+  keeper refreshes them every 15 s — DNS and downloads work in all apps, not
+  just the browser. The storage patch was also built for Evolution X
+  (preserving its previous `services.jar` modifications), and the payload was
+  split by `lineage`/`evox` profiles so each system gets its own set. UI:
+  animations and micro-interactions, removed extra toasts, polished the main
+  screen. Known limitation: Google Play still shows “Free up space” (code
+  1047) when installing — APKs can be installed via `adb`/`pm install`.
+- **1.9.0** (`versionCode 35`) — new UI based on `дизайн.md`: a carousel of
+  system cards with mini-tabs, preparation telemetry right on the card, a
+  session terminal, and a settings screen. Added a third system to the APK —
+  **Evolution X 12.4** (Android 17) with a pinned archive from GitHub, a
+  separate `userdata-evox.img`, and a `profiles/evox` patch profile.
+  LineageOS Vanilla and GApps share `userdata-lineage.img`. The layout moved
+  to `images/<id>/system.raw` with automatic migration from the old layout.
+  Each system's downloads are cached separately.
+- **1.8.0** — two hardcoded variants in one APK: **Vanilla** and **GApps
+  (MindTheGapps)**.
+- **1.7.8** — fixed device reset after ~6 minutes of session. Cause —
+  `vivo_daemon` (HangVivo): when host `system_server` disappears it arms the
+  PMIC watchdog (`vivo_wdt_monitor_start:0x03|300` +
+  `pmic_wdt_enable:0x03|300`, loop `120/100 ×3`), and `init`-disable no longer
+  helps. During a session the daemon is put into `SIGSTOP`, a suppressor
+  watches for restarts, and `50_return.sh` sends `SIGCONT` only after host
+  `system_server` is back up. `gh-watchdog` on the other hand is kept enabled
+  (`disable=0`): upstream `echo 1` stops petting and itself leads to
+  `PMIC_WATCHDOG_S2`. The separate `wdog_guard.sh` was removed. Verified:
+  20.5 minutes of session, zero watchdog triggers, clean return.
+- **1.7.7** — interim build (`versionCode 33`): the same `vivo_daemon` fix,
+  plus investigation notes in `STATUS.md`.
+- **1.7.6** — fixed emulated storage: when there is no primary volume,
+  `StorageManager` adds a synthetic `external_primary` (`emulated;0` →
+  `/storage/emulated/0`), so `MediaProvider` finds the volume (`scan_volume`
+  no longer throws `Volume external_primary not found`), and screenshots and
+  downloads work. Also `/storage/emulated/0`, `/storage/self/primary`, and
+  `/mnt/user/0/emulated` are mounted in the container. Watchdog is no longer
+  disabled: `gh-watchdog/disable` is forced to `0`, `pet_watchdog` is
+  checked, and diagnostics were added to `60_logs.sh`.
+- **1.7.4** — fixed return: guest processes are identified by root, not by the
+  `z9_stage` string in `mountinfo`. In 1.7.3 the filter matched host processes
+  and killed host `vold` → reboot (`vold-failed`). Plus detailed logging of
+  every killed guest PID.
+- **1.7.3** — universal unlocking: the guest starts its own `keystore2` and
+  creates its own SP on any Z9 Turbo, without the OriginOS password and
+  without being tied to a specific device's keys.
+- **1.7.2** — reliable exit via Vol Up + Vol Down: host surfaceflinger comes
+  back immediately after the guest stops (the screen does not stay black), the
+  panel is kept on, gh-watchdog is not re-enabled until reboot, and
+  `return.log` was added.
+- **1.7.1** — working launch with isolated `/data` on a sparse ext4 image
+  `userdata.img`: passwordless seed synthetic password, GSI unlocks without
+  the OriginOS password.
+- **1.7.0** — first release with sparse `userdata.img`.
 
 ---
 
-## Ручной запуск без APK
+## Manual launch without the APK
 
-Если APK недоступен, но есть root, ADB и уже разложенный payload:
+If the APK is unavailable but you have root, ADB, and an already deployed
+payload:
 
 ```sh
 adb shell mkdir -p /data/local/tmp/z9_stage/images/lineage-vanilla
@@ -421,14 +419,14 @@ su -c 'sh /data/local/tmp/z9_stage/20_prepare.sh'
 su -c 'sh /data/local/tmp/z9_stage/start_bg.sh'
 ```
 
-Для Evolution X вручную: положите `.img.xz` в stage, распакуйте
+For Evolution X manually: put `.img.xz` into the stage, unpack
 `LD_LIBRARY_PATH=$PWD/lib ./7zz e -so archive.img.xz > images/evox/system.raw.part`,
-переименуйте в `images/evox/system.raw`, сверьте sha256
+rename to `images/evox/system.raw`, verify sha256
 `e5a0b0c167e3bcbfda2b184a837ac5549145e24661cc87d36a487dee3fcc7993`,
-запишите его в `images/evox/.image_verified`, а в `active_system` —
-`evox`, в `active_userdata` — `userdata-evox`.
+write it to `images/evox/.image_verified`, and put `evox` in `active_system`
+and `userdata-evox` in `active_userdata`.
 
-Возврат:
+Return:
 
 ```sh
 su -c 'sh /data/local/tmp/z9_stage/50_return.sh'
@@ -436,24 +434,24 @@ su -c 'sh /data/local/tmp/z9_stage/50_return.sh'
 
 ---
 
-## Безопасность
+## Security
 
-Проект не изменяет стоковые разделы, но работает с root и монтирует образы
-в `/data`. Перед экспериментами сделайте резервную копию важных данных.
-Автор не несёт ответственности за возможную потерю данных, блокировку
-загрузчика или другие последствия.
+The project does not modify stock partitions, but it works with root and mounts
+images under `/data`. Back up important data before experimenting. The author
+is not responsible for possible data loss, bootloader lock, or other
+consequences.
 
-Не публикуйте в issue и логах серийные номера устройства, ADB-ключи и
-персональные данные.
+Do not publish device serial numbers, ADB keys, or personal data in issues and
+logs.
 
 ---
 
 ## Credits
 
-- Идея userspace-подхода и volume-chord — **hollowroot (NeFaniZzz)**.
-- Базовая структура скриптов — адаптация **OneLineage**.
-- Реализация под iQOO Z9 Turbo — **iqoofurry**.
+- Userspace approach and volume-chord idea — **hollowroot (NeFaniZzz)**.
+- Base script structure — adapted from **OneLineage**.
+- Implementation for iQOO Z9 Turbo — **iqoofurry**.
 - GSI — **MisterZtr** (SourceForge).
-- Запуск EvoX — skb8
+- EvoX launch — skb8
 - Evolution X GSI — **Doze-off / EvoX_treble** (GitHub).
-- LineageOS — команда **LineageOS**.
+- LineageOS — the **LineageOS** team.
